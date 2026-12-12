@@ -1,0 +1,17 @@
+{
+  "name": "il2cpp-auto-dumper-agent",
+  "private": true,
+  "version": "1.0.0",
+  "dependencies": {
+    "frida-il2cpp-bridge": "0.13.1"
+  },
+  "devDependencies": {
+    "@types/frida-gum": "^19.0.0",
+    "frida-compile": "19.0.5",
+    "typescript": "^5.9.0"
+  },
+  "scripts": {
+    "build": "frida-compile agent.ts -o build/agent.js"
+  }
+}
+
