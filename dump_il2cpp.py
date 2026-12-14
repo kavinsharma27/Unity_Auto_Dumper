@@ -656,26 +656,51 @@ def runtime_dump(
             )
 
         progress_cb(62, "GENERATING DUMP.CS")
-        emit("DUMP", "INFO", "Enumerating live IL2CPP domain classes, fields, and method RVAs...")
-        try:
-            bundle_res = dict(
-                _call_with_timeout(
-                    lambda: dict(script.exports_sync.dumpRuntimeBundle(dump_file, json_file, target_dir)),
-                    55,
-                    "Il2Cpp.perform runtime dump",
+        if info.get("isHoudini"):
+            emit("INFO", "INFO", "Houdini binary translation detected (x86_64 host running ARM64/ARM); skipping direct Il2Cpp.perform.")
+        else:
+            emit("DUMP", "INFO", "Enumerating live IL2CPP domain classes, fields, and method RVAs...")
+            try:
+                bundle_res = dict(
+                    _call_with_timeout(
+                        lambda: dict(script.exports_sync.dumpRuntimeBundle(dump_file, json_file, target_dir)),
+                        55,
+                        "Il2Cpp.perform runtime dump",
+                    )
                 )
-            )
-            emit(
-                "TARGET",
-                "INFO",
-                f"Live IL2CPP domain captured (Unity {bundle_res.get('unityVersion') or 'unknown'}, {bundle_res.get('assemblyCount', '?')} assemblies)",
-            )
-        except Exception as il2cpp_err:
-            emit(
-                "INFO",
-                "INFO",
-                f"Live Il2Cpp.perform skipped ({il2cpp_err}); continuing with reconstructed libil2cpp.so + recovered metadata.",
-            )
+                emit(
+                    "TARGET",
+                    "INFO",
+                    f"Live IL2CPP domain captured (Unity {bundle_res.get('unityVersion') or 'unknown'}, {bundle_res.get('assemblyCount', '?')} assemblies)",
+                )
+            except Exception as il2cpp_err:
+                emit(
+                    "INFO",
+                    "INFO",
+                    f"Live Il2Cpp.perform skipped ({il2cpp_err}); continuing with reconstructed libil2cpp.so + recovered metadata.",
+                )
+
+        if not bundle_res and (need_metadata_from_mem and not meta_mem_res.get("found") or info.get("isHoudini")):
+            emit("DUMP", "INFO", "Walking live Il2CppImage/Il2CppClass structures directly from runtime memory...")
+            try:
+                walk_res = dict(
+                    _call_with_timeout(
+                        lambda: dict(script.exports_sync.dumpLiveClassesFromMemory(dump_file, json_file, target_dir)),
+                        120,
+                        "Live memory class walk",
+                    )
+                )
+                if walk_res.get("found"):
+                    bundle_res = walk_res
+                    emit(
+                        "DUMP",
+                        "SUCCESS",
+                        f"Recovered {walk_res.get('classCount', 0)} classes and {walk_res.get('methodCount', 0)} methods across {walk_res.get('assemblyCount', 0)} assemblies from live memory.",
+                    )
+                else:
+                    emit("INFO", "INFO", f"Live class memory walk did not match: {walk_res.get('reason', 'unknown')}")
+            except Exception as walk_err:
+                emit("INFO", "INFO", f"Live class memory walk skipped ({walk_err}).")
 
         if errors and not mod_res:
             raise DumpError(errors[-1])
