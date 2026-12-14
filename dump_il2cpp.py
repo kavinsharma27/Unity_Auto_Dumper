@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 import zipfile
@@ -35,6 +36,7 @@ from adb_discovery import (
 from deobfuscate_dump import detect_obfuscation, generate_outputs
 from elf_reconstructor import ElfInspection, inspect_elf, reconstruct_elf_from_memory
 from il2cpp_artifacts import (
+    find_and_extract_metadata_in_bytes,
     generate_dummy_dlls,
     generate_il2cpp_header,
     generate_script_json,
@@ -267,6 +269,27 @@ def start_frida_server(adb_path: Path, serial: str, local_server: Path, port: in
         raise DumpError(f"frida-server started without root privileges: {uid_line or 'unknown UID'}")
 
 
+def _call_with_timeout(fn: Callable[[], object], timeout_seconds: float, label: str) -> object:
+    """Run a blocking Frida/RPC call with a hard deadline so UI never hangs indefinitely."""
+    result_box: list[object] = []
+    error_box: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            result_box.append(fn())
+        except BaseException as exc:
+            error_box.append(exc)
+
+    worker = threading.Thread(target=target, daemon=True)
+    worker.start()
+    worker.join(timeout=timeout_seconds)
+    if worker.is_alive():
+        raise DumpError(f"{label} timed out after {int(timeout_seconds)}s.")
+    if error_box:
+        raise error_box[0]
+    return result_box[0] if result_box else None
+
+
 def _pull_remote_file(adb_path: Path, serial: str, remote_path: str, local_path: Path, stage_name: str) -> None:
     validate_name(stage_name, "remote temp filename")
     remote_copy = f"/sdcard/Download/{stage_name}"
@@ -274,6 +297,171 @@ def _pull_remote_file(adb_path: Path, serial: str, remote_path: str, local_path:
     local_path.parent.mkdir(parents=True, exist_ok=True)
     adb(adb_path, serial, "pull", remote_copy, str(local_path), timeout=300)
     adb_root_shell(adb_path, serial, f"rm -f {remote_path} {remote_copy}", check=False)
+
+
+def _root_proc_mem_dump(
+    *,
+    adb_path: Path,
+    serial: str,
+    pid: int,
+    run_dir: Path,
+    need_metadata_from_mem: bool,
+    emit: Callable[[str, str, str], None],
+    progress_cb: Callable[[int, str], None],
+) -> dict[str, object]:
+    """Direct root /proc/<pid>/mem dumper fallback when Frida attach/ptrace is blocked or hangs."""
+    maps_raw = adb_root_shell(adb_path, serial, f"cat /proc/{pid}/maps", timeout=20)
+    if not maps_raw.strip():
+        raise DumpError(f"Could not read /proc/{pid}/maps for direct root memory dump.")
+
+    lib_segments: list[tuple[int, int, str]] = []
+    anon_candidates: list[tuple[int, int, str]] = []
+    for line in maps_raw.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 2 or "-" not in parts[0]:
+            continue
+        start_s, end_s = parts[0].split("-", 1)
+        perms = parts[1]
+        path_col = parts[5].strip() if len(parts) >= 6 else ""
+        try:
+            start = int(start_s, 16)
+            end = int(end_s, 16)
+        except ValueError:
+            continue
+        size = end - start
+        if size <= 0:
+            continue
+
+        if "libil2cpp.so" in path_col:
+            lib_segments.append((start, end, perms))
+        elif (
+            need_metadata_from_mem
+            and perms.startswith("r")
+            and 2 * 1024 * 1024 <= size <= 96 * 1024 * 1024
+            and not any(
+                skip in path_col
+                for skip in ("/system/", "/vendor/", "/apex/", ".art", ".oat", ".vdex", ".odex", ".dex", ".ttf", ".apk", ".so")
+            )
+        ):
+            anon_candidates.append((start, end, path_col or "[anon]"))
+
+    if not lib_segments:
+        raise DumpError(f"libil2cpp.so is not mapped in /proc/{pid}/maps.")
+
+    lib_segments.sort(key=lambda s: s[0])
+    min_base = lib_segments[0][0]
+    max_end = max(s[1] for s in lib_segments)
+    total_size = max_end - min_base
+
+    for line in maps_raw.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 2 or "-" not in parts[0]:
+            continue
+        start_s, end_s = parts[0].split("-", 1)
+        perms = parts[1]
+        path_col = parts[5].strip() if len(parts) >= 6 else ""
+        try:
+            start = int(start_s, 16)
+            end = int(end_s, 16)
+        except ValueError:
+            continue
+        if start == max_end and (not path_col or "[anon" in path_col) and (end - start) <= 32 * 1024 * 1024 and perms.startswith("r"):
+            lib_segments.append((start, end, perms))
+            max_end = end
+            total_size = max_end - min_base
+
+    progress_cb(48, "DUMPING MEMORY")
+    emit("DUMP", "INFO", f"Dumping libil2cpp.so ({total_size / (1024 * 1024):.1f} MB) via root /proc/{pid}/mem...")
+
+    remote_so = f"/sdcard/Download/libil2cpp-proc-{int(time.time())}.so"
+    dd_cmds = [f"rm -f {remote_so}; truncate -s {total_size} {remote_so} 2>/dev/null || true"]
+    for start, end, perms in lib_segments:
+        if not perms.startswith("r"):
+            continue
+        skip_pages = start // 4096
+        seek_pages = (start - min_base) // 4096
+        count_pages = (end - start) // 4096
+        if count_pages > 0:
+            dd_cmds.append(
+                f"dd if=/proc/{pid}/mem of={remote_so} bs=4096 skip={skip_pages} seek={seek_pages} count={count_pages} conv=notrunc 2>/dev/null || true"
+            )
+    dd_cmds.append(f"chmod 664 {remote_so}")
+    adb_root_shell(adb_path, serial, "\n".join(dd_cmds), timeout=180)
+
+    raw_so_path = run_dir / "_libil2cpp_mem.so"
+    adb(adb_path, serial, "pull", remote_so, str(raw_so_path), timeout=300)
+    adb_root_shell(adb_path, serial, f"rm -f {remote_so}", check=False)
+
+    if not raw_so_path.is_file() or raw_so_path.stat().st_size < 4096:
+        raise DumpError("Root /proc/<pid>/mem dump produced an empty libil2cpp.so image.")
+
+    progress_cb(72, "RECONSTRUCTING ELF")
+    emit("DUMP", "INFO", "Reconstructing ELF program headers & dynamic sections for IDA/Ghidra...")
+    reconstructed_so = run_dir / "libil2cpp.so"
+    elf_info = reconstruct_elf_from_memory(raw_so_path, reconstructed_so, runtime_base=min_base)
+    raw_so_path.unlink(missing_ok=True)
+    emit(
+        "ARCH",
+        "SUCCESS" if elf_info.is_valid else "INFO",
+        f"ELF reconstructed: {elf_info.architecture} | Segments: {elf_info.load_segments} | Sections: {elf_info.shnum} | Dynamic symbols: {elf_info.dynamic_symbols}",
+    )
+
+    meta_found = False
+    if need_metadata_from_mem and anon_candidates:
+        anon_candidates.sort(key=lambda item: abs((item[1] - item[0]) - 16 * 1024 * 1024))
+        emit("DUMP", "INFO", f"Scanning {min(len(anon_candidates), 8)} memory region(s) for decrypted global-metadata.dat...")
+        for idx, (r_start, r_end, r_label) in enumerate(anon_candidates[:8]):
+            skip_pages = r_start // 4096
+            count_pages = (r_end - r_start) // 4096
+            remote_reg = f"/sdcard/Download/memreg-{pid}-{idx}.bin"
+            local_reg = run_dir / f"_memreg_{idx}.bin"
+            try:
+                adb_root_shell(
+                    adb_path,
+                    serial,
+                    f"dd if=/proc/{pid}/mem of={remote_reg} bs=4096 skip={skip_pages} count={count_pages} 2>/dev/null; chmod 664 {remote_reg}",
+                    timeout=90,
+                    check=False,
+                )
+                adb(adb_path, serial, "pull", remote_reg, str(local_reg), timeout=120, check=False)
+                adb_root_shell(adb_path, serial, f"rm -f {remote_reg}", check=False)
+                if local_reg.is_file() and local_reg.stat().st_size >= 4096:
+                    extracted = find_and_extract_metadata_in_bytes(local_reg.read_bytes())
+                    if extracted:
+                        meta_bytes, meta_ver = extracted
+                        meta_dest = run_dir / "global-metadata.dat"
+                        meta_dest.write_bytes(meta_bytes)
+                        meta_found = True
+                        emit(
+                            "DUMP",
+                            "SUCCESS",
+                            f"Recovered decrypted global-metadata.dat from {r_label} (v{meta_ver}, {len(meta_bytes):,} bytes)",
+                        )
+                        break
+            finally:
+                local_reg.unlink(missing_ok=True)
+
+    return {
+        "pid": pid,
+        "method": "root-proc-mem",
+        "moduleBase": hex(min_base),
+        "moduleSize": total_size,
+        "metadataFromMemory": {"found": meta_found},
+        "elfInspection": {
+            "isValid": elf_info.is_valid,
+            "architecture": elf_info.architecture,
+            "bitness": elf_info.bitness,
+            "loadSegments": elf_info.load_segments,
+            "sections": elf_info.shnum,
+            "dynamicSymbols": elf_info.dynamic_symbols,
+            "issues": list(elf_info.issues),
+        },
+        "dump": {
+            "path": str(run_dir / "dump.cs"),
+            "runtimeJsonPath": None,
+            "reconstructedLibPath": str(reconstructed_so),
+        },
+    }
 
 
 def runtime_dump(
@@ -298,9 +486,26 @@ def runtime_dump(
     if not separator or not port_text.isdigit():
         raise DumpError("Frida host must use host:port format.")
 
+    emit("ADB", "INFO", f"Connecting to frida-server on {host}:{int(port_text)}...")
     manager = frida.get_device_manager()
     device = manager.add_remote_device(f"{host}:{int(port_text)}")
-    session = device.attach(pid)
+    try:
+        _call_with_timeout(lambda: device.enumerate_processes(), 15, "Frida daemon handshake")
+        emit("TARGET", "INFO", f"Attaching Frida to PID {pid}...")
+        session = _call_with_timeout(lambda: device.attach(pid), 25, f"Frida attach to PID {pid}")
+    except Exception as attach_err:
+        emit("DUMP", "INFO", f"Frida attach did not complete ({attach_err}); switching to direct root /proc/{pid}/mem dumper...")
+        return _root_proc_mem_dump(
+            adb_path=adb_path,
+            serial=serial,
+            pid=pid,
+            run_dir=run_dir,
+            need_metadata_from_mem=need_metadata_from_mem,
+            emit=emit,
+            progress_cb=progress_cb,
+        )
+
+    emit("DUMP", "INFO", "Loading Frida instrumentation agent (qjs)...")
     script = session.create_script(agent_path.read_text(encoding="utf-8"), runtime="qjs")
     errors: list[str] = []
 
@@ -309,7 +514,31 @@ def runtime_dump(
             errors.append(str(message.get("stack") or message.get("description")))
 
     script.on("message", on_message)
-    script.load()
+    try:
+        _call_with_timeout(script.load, 20, "Frida script load")
+        emit("DUMP", "INFO", "Querying libil2cpp.so module mapping...")
+        info = dict(_call_with_timeout(lambda: dict(script.exports_sync.info()), 15, "Frida module info"))
+    except Exception as init_err:
+        try:
+            script.unload()
+        except Exception:
+            pass
+        try:
+            session.detach()
+        except Exception:
+            pass
+        emit("DUMP", "INFO", f"Frida agent handshake stalled ({init_err}); switching to direct root /proc/{pid}/mem dumper...")
+        return _root_proc_mem_dump(
+            adb_path=adb_path,
+            serial=serial,
+            pid=pid,
+            run_dir=run_dir,
+            need_metadata_from_mem=need_metadata_from_mem,
+            emit=emit,
+            progress_cb=progress_cb,
+        )
+
+    emit("ARCH", "INFO", f"Runtime module: {info.get('moduleName')} @ {info.get('moduleBase')} ({info.get('arch')}, {int(info.get('pointerSize', 8)) * 8}-bit)")
 
     stamp_id = int(time.time())
     target_dir = f"/data/data/{package}/cache"
@@ -319,38 +548,64 @@ def runtime_dump(
     meta_file = f"global-metadata-{stamp_id}.dat"
 
     started = time.monotonic()
-    try:
-        info = dict(script.exports_sync.info())
-        emit("TARGET", "INFO", f"Attached to {info.get('identifier') or package} (Unity {info.get('unityVersion') or 'unknown'}, {info.get('assemblies', '?')} assemblies)")
-        emit("ARCH", "INFO", f"Runtime module: {info.get('moduleName')} @ {info.get('moduleBase')} ({info.get('arch')}, {int(info.get('pointerSize', 8)) * 8}-bit)")
+    mod_res: dict[str, object] = {}
+    meta_mem_res: dict[str, object] = {"found": False}
+    bundle_res: dict[str, object] | None = None
 
+    try:
         progress_cb(45, "DUMPING MEMORY")
         emit("DUMP", "INFO", "Dumping libil2cpp.so directly from runtime memory...")
-        mod_res = dict(script.exports_sync.dumpModule(so_file, target_dir))
+        mod_res = dict(_call_with_timeout(lambda: dict(script.exports_sync.dumpModule(so_file, target_dir)), 90, "libil2cpp.so memory dump"))
 
-        meta_mem_res: dict[str, object] = {"found": False}
         if need_metadata_from_mem:
             emit("DUMP", "INFO", "Scanning process memory for decrypted global-metadata.dat...")
-            meta_mem_res = dict(script.exports_sync.dumpMetadataFromMemory(meta_file, target_dir))
+            meta_mem_res = dict(
+                _call_with_timeout(
+                    lambda: dict(script.exports_sync.dumpMetadataFromMemory(meta_file, target_dir)),
+                    90,
+                    "global-metadata.dat memory scan",
+                )
+            )
 
         progress_cb(62, "GENERATING DUMP.CS")
-        emit("DUMP", "INFO", "Enumerating IL2CPP domain classes, fields, and method RVAs...")
-        bundle_res = dict(script.exports_sync.dumpRuntimeBundle(dump_file, json_file, target_dir))
+        emit("DUMP", "INFO", "Enumerating live IL2CPP domain classes, fields, and method RVAs...")
+        try:
+            bundle_res = dict(
+                _call_with_timeout(
+                    lambda: dict(script.exports_sync.dumpRuntimeBundle(dump_file, json_file, target_dir)),
+                    55,
+                    "Il2Cpp.perform runtime dump",
+                )
+            )
+            emit(
+                "TARGET",
+                "INFO",
+                f"Live IL2CPP domain captured (Unity {bundle_res.get('unityVersion') or 'unknown'}, {bundle_res.get('assemblyCount', '?')} assemblies)",
+            )
+        except Exception as il2cpp_err:
+            emit(
+                "INFO",
+                "INFO",
+                f"Live Il2Cpp.perform skipped ({il2cpp_err}); continuing with reconstructed libil2cpp.so + recovered metadata.",
+            )
 
-        if errors:
+        if errors and not mod_res:
             raise DumpError(errors[-1])
     finally:
-        script.unload()
-        session.detach()
+        try:
+            script.unload()
+        except Exception:
+            pass
+        try:
+            session.detach()
+        except Exception:
+            pass
 
-    # Pull dumped runtime files
     progress_cb(74, "PULLING ARTIFACTS")
     dump_cs_path = run_dir / "dump.cs"
-    runtime_json_path = run_dir / "_runtime_symbols.json"
+    runtime_json_path: Path | None = None
     raw_so_path = run_dir / "_libil2cpp_mem.so"
 
-    _pull_remote_file(adb_path, serial, str(bundle_res["dumpPath"]), dump_cs_path, dump_file)
-    _pull_remote_file(adb_path, serial, str(bundle_res["jsonPath"]), runtime_json_path, json_file)
     _pull_remote_file(adb_path, serial, str(mod_res["path"]), raw_so_path, so_file)
 
     if meta_mem_res.get("found"):
@@ -358,10 +613,11 @@ def runtime_dump(
         _pull_remote_file(adb_path, serial, str(meta_mem_res["path"]), mem_meta_path, meta_file)
         emit("DUMP", "SUCCESS", f"Recovered decrypted global-metadata.dat from memory (v{meta_mem_res.get('version')}, {mem_meta_path.stat().st_size:,} bytes)")
 
-    if not dump_cs_path.is_file() or dump_cs_path.stat().st_size < 256:
-        raise DumpError("Runtime dump.cs returned empty or incomplete.")
+    if bundle_res:
+        runtime_json_path = run_dir / "_runtime_symbols.json"
+        _pull_remote_file(adb_path, serial, str(bundle_res["dumpPath"]), dump_cs_path, dump_file)
+        _pull_remote_file(adb_path, serial, str(bundle_res["jsonPath"]), runtime_json_path, json_file)
 
-    # Reconstruct ELF headers of memory-dumped libil2cpp.so
     progress_cb(82, "RECONSTRUCTING ELF")
     emit("DUMP", "INFO", "Reconstructing ELF program headers & dynamic sections for IDA/Ghidra...")
     runtime_base_int = int(str(mod_res.get("base") or "0"), 16)
@@ -378,9 +634,13 @@ def runtime_dump(
         f"ELF reconstructed: {elf_info.architecture} | Segments: {elf_info.load_segments} | Sections: {elf_info.shnum} | Dynamic symbols: {elf_info.dynamic_symbols}",
     )
 
-    class_count = len(re.findall(r"^\s*(?:class|struct|enum|interface)\s+", dump_cs_path.read_text(encoding="utf-8", errors="replace"), re.MULTILINE))
+    class_count = 0
+    if dump_cs_path.is_file() and dump_cs_path.stat().st_size >= 256:
+        class_count = len(re.findall(r"^\s*(?:class|struct|enum|interface)\s+", dump_cs_path.read_text(encoding="utf-8", errors="replace"), re.MULTILINE))
+
     return {
         "pid": pid,
+        "method": "frida-runtime",
         "fridaHost": frida_host,
         "target": info,
         "moduleDump": mod_res,
@@ -397,10 +657,10 @@ def runtime_dump(
         "elapsedSeconds": round(time.monotonic() - started, 3),
         "dump": {
             "path": str(dump_cs_path),
-            "runtimeJsonPath": str(runtime_json_path),
+            "runtimeJsonPath": str(runtime_json_path) if runtime_json_path and runtime_json_path.is_file() else None,
             "reconstructedLibPath": str(reconstructed_so),
-            "size": dump_cs_path.stat().st_size,
-            "sha256": sha256(dump_cs_path),
+            "size": dump_cs_path.stat().st_size if dump_cs_path.is_file() else 0,
+            "sha256": sha256(dump_cs_path) if dump_cs_path.is_file() else None,
             "typeDeclarations": class_count,
         },
     }
@@ -580,9 +840,26 @@ def execute_dump(
             progress_cb=progress,
         )
         manifest["runtime"] = runtime_res
-        runtime_json_path = Path(str(runtime_res["dump"]["runtimeJsonPath"]))
+        raw_json_val = runtime_res["dump"].get("runtimeJsonPath")
+        runtime_json_path = Path(str(raw_json_val)) if raw_json_val else None
         reconstructed_so = Path(str(runtime_res["dump"]["reconstructedLibPath"]))
-        runtime_bundle = json.loads(runtime_json_path.read_text(encoding="utf-8"))
+        if runtime_json_path and runtime_json_path.is_file():
+            runtime_bundle = json.loads(runtime_json_path.read_text(encoding="utf-8"))
+        elif _metadata_is_valid(metadata_dest):
+            emit("DUMP", "INFO", "Building dump.cs & symbol bundle from reconstructed libil2cpp.so + recovered global-metadata.dat...")
+            ext_ok = try_external_il2cppdumper(tools_dir, reconstructed_so, metadata_dest, run_dir)
+            if not ext_ok:
+                runtime_bundle = parse_static_il2cpp_metadata(metadata_dest)
+                if not runtime_bundle:
+                    raise DumpError("Failed to decode recovered global-metadata.dat.")
+                cls_count = write_static_dump_cs(runtime_bundle, dump_cs_path)
+                emit("DUMP", "SUCCESS", f"Generated dump.cs ({cls_count} types) from recovered global-metadata.dat.")
+            else:
+                emit("DUMP", "SUCCESS", "Generated full Il2CppDumper output bundle.")
+        else:
+            raise DumpError(
+                f"Reconstructed libil2cpp.so saved to {run_dir}, but decrypted global-metadata.dat was not found in runtime memory."
+            )
     else:
         # Non-rooted or offline static fallback
         if not _metadata_is_valid(metadata_dest):

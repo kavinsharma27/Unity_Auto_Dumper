@@ -33,6 +33,7 @@ from elf_reconstructor import (
     reconstruct_elf_from_memory,
 )
 from il2cpp_artifacts import (
+    find_and_extract_metadata_in_bytes,
     generate_dummy_dlls,
     generate_il2cpp_header,
     generate_script_json,
@@ -338,6 +339,15 @@ class UniversalDumperTests(unittest.TestCase):
             self.assertEqual(parsed["classes"][0]["fullName"], "Game.Hero")
             self.assertEqual(parsed["classes"][0]["fields"][0]["name"], "hp")
             self.assertEqual(parsed["classes"][0]["methods"][0]["name"], "Jump")
+
+            # Verify raw memory buffer extraction + trimming
+            blob = b"\x00" * 137 + bytes(buf) + b"\xff" * 200
+            extracted = find_and_extract_metadata_in_bytes(blob)
+            self.assertIsNotNone(extracted)
+            assert extracted is not None
+            trimmed, ver = extracted
+            self.assertEqual(ver, 29)
+            self.assertEqual(len(trimmed), len(buf))
 
 
 if __name__ == "__main__":

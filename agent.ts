@@ -141,7 +141,7 @@ function validateMetadataCandidate(ptr: NativePointer, remainingBytes: number): 
                 validPairs += 1;
             }
         }
-        if (validPairs < 6 || maxEnd > remainingBytes) {
+        if (validPairs < 4 || maxEnd > remainingBytes) {
             return null;
         }
         return maxEnd;
@@ -150,181 +150,44 @@ function validateMetadataCandidate(ptr: NativePointer, remainingBytes: number): 
     }
 }
 
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => {
+            reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s`));
+        }, ms);
+        promise.then(
+            val => {
+                clearTimeout(timer);
+                resolve(val);
+            },
+            err => {
+                clearTimeout(timer);
+                reject(err);
+            }
+        );
+    });
+}
+
 rpc.exports = {
-    async info(): Promise<Record<string, string | number>> {
-        let result: Record<string, string | number> = {};
-        await Il2Cpp.perform(() => {
-            const mod = findIl2CppModule();
-            result = {
-                identifier: Il2Cpp.application.identifier ?? "",
-                version: Il2Cpp.application.version ?? "",
-                unityVersion: Il2Cpp.unityVersion,
-                assemblies: Il2Cpp.domain.assemblies.length,
-                moduleName: mod.name,
-                modulePath: mod.path,
-                moduleBase: mod.base.toString(),
-                moduleSize: mod.size,
-                arch: Process.arch,
-                pointerSize: Process.pointerSize
-            };
-        });
-        return result;
-    },
-
-    async dump(fileName: string, directory: string): Promise<string> {
-        const destination = `${directory}/${fileName}`;
-        await Il2Cpp.perform(() => {
-            const file = new File(destination, "w");
-            try {
-                for (const assembly of Il2Cpp.domain.assemblies) {
-                    for (const klass of assembly.image.classes) {
-                        file.write(`${klass}\n\n`);
-                    }
-                }
-                file.flush();
-            } finally {
-                file.close();
-            }
-        });
-        return destination;
-    },
-
-    async dumpRuntimeBundle(dumpFileName: string, jsonFileName: string, directory: string): Promise<Record<string, unknown>> {
-        const dumpPath = `${directory}/${dumpFileName}`;
-        const jsonPath = `${directory}/${jsonFileName}`;
-        let classCount = 0;
-        let methodCount = 0;
-        let assemblyCount = 0;
-        let unityVersion = "";
-        let moduleBaseStr = "0x0";
-        let moduleSize = 0;
-
-        await Il2Cpp.perform(() => {
-            const mod = findIl2CppModule();
-            const baseAddr = mod.base;
-            moduleBaseStr = baseAddr.toString();
-            moduleSize = mod.size;
-            unityVersion = Il2Cpp.unityVersion;
-
-            const dumpFile = new File(dumpPath, "w");
-            const classesOut: RuntimeClassExport[] = [];
-            const assembliesOut: string[] = [];
-
-            try {
-                for (const assembly of Il2Cpp.domain.assemblies) {
-                    assemblyCount += 1;
-                    const asmName = assembly.name;
-                    assembliesOut.push(asmName);
-
-                    for (const klass of assembly.image.classes) {
-                        classCount += 1;
-                        dumpFile.write(`${klass}\n\n`);
-
-                        const fieldsOut: RuntimeFieldExport[] = [];
-                        for (const field of klass.fields) {
-                            fieldsOut.push({
-                                name: field.name,
-                                type: field.type.name,
-                                offset: `0x${field.offset.toString(16)}`,
-                                isStatic: field.isStatic
-                            });
-                        }
-
-                        const methodsOut: RuntimeMethodExport[] = [];
-                        for (const method of klass.methods) {
-                            methodCount += 1;
-                            let rvaHex = "0x0";
-                            let vaHex = "0x0";
-                            try {
-                                const va = method.virtualAddress;
-                                if (!va.isNull()) {
-                                    vaHex = va.toString();
-                                    if (va.compare(baseAddr) >= 0) {
-                                        rvaHex = va.sub(baseAddr).toString();
-                                    }
-                                }
-                            } catch (_) {
-                                // Some abstract/generic methods do not have a materialized address.
-                            }
-
-                            const paramsOut: { name: string; type: string }[] = [];
-                            try {
-                                for (const param of method.parameters) {
-                                    paramsOut.push({
-                                        name: param.name,
-                                        type: param.type.name
-                                    });
-                                }
-                            } catch (_) {
-                                // Ignore unreadable parameter metadata.
-                            }
-
-                            methodsOut.push({
-                                name: method.name,
-                                rva: rvaHex,
-                                va: vaHex,
-                                returnType: method.returnType.name,
-                                parameters: paramsOut,
-                                isStatic: method.isStatic
-                            });
-                        }
-
-                        classesOut.push({
-                            assembly: asmName,
-                            namespace: klass.namespace ?? "",
-                            name: klass.name,
-                            fullName: klass.fullName,
-                            isEnum: klass.isEnum,
-                            isValueType: klass.isValueType,
-                            isInterface: klass.isInterface,
-                            fields: fieldsOut,
-                            methods: methodsOut
-                        });
-                    }
-                }
-                dumpFile.flush();
-            } finally {
-                dumpFile.close();
-            }
-
-            const jsonFile = new File(jsonPath, "w");
-            try {
-                jsonFile.write(
-                    JSON.stringify({
-                        unityVersion,
-                        arch: Process.arch,
-                        pointerSize: Process.pointerSize,
-                        moduleBase: moduleBaseStr,
-                        moduleSize,
-                        assemblies: assembliesOut,
-                        classes: classesOut
-                    })
-                );
-                jsonFile.flush();
-            } finally {
-                jsonFile.close();
-            }
-        });
-
+    // Pure module/process query — never calls Il2Cpp.perform() so it cannot hang on Houdini or custom builds.
+    info(): Record<string, string | number> {
+        const mod = findIl2CppModule();
         return {
-            dumpPath,
-            jsonPath,
-            unityVersion,
-            moduleBase: moduleBaseStr,
-            moduleSize,
-            assemblyCount,
-            classCount,
-            methodCount
+            moduleName: mod.name,
+            modulePath: mod.path,
+            moduleBase: mod.base.toString(),
+            moduleSize: mod.size,
+            arch: Process.arch,
+            pointerSize: Process.pointerSize
         };
     },
 
-    async dumpModule(fileName: string, directory: string): Promise<Record<string, unknown>> {
+    dumpModule(fileName: string, directory: string): Record<string, unknown> {
         const mod = findIl2CppModule();
         const modPath = mod.path;
         let minBase = mod.base;
         let maxEnd = mod.base.add(mod.size);
 
-        // Expand span across all contiguous mapped segments backed by libil2cpp.so + trailing bss.
         const ranges = Process.enumerateRanges("---").filter(r => {
             if (r.file && r.file.path === modPath) {
                 return true;
@@ -360,7 +223,7 @@ rpc.exports = {
         };
     },
 
-    async dumpMetadataFromMemory(fileName: string, directory: string): Promise<Record<string, unknown>> {
+    dumpMetadataFromMemory(fileName: string, directory: string): Record<string, unknown> {
         const destination = `${directory}/${fileName}`;
         const ranges = Process.enumerateRanges("r--");
         const pattern = "AF 1B B1 FA";
@@ -394,5 +257,168 @@ rpc.exports = {
         }
 
         return { found: false };
+    },
+
+    async dump(fileName: string, directory: string): Promise<string> {
+        const destination = `${directory}/${fileName}`;
+        await withTimeout(
+            Il2Cpp.perform(() => {
+                const file = new File(destination, "w");
+                try {
+                    for (const assembly of Il2Cpp.domain.assemblies) {
+                        for (const klass of assembly.image.classes) {
+                            file.write(`${klass}\n\n`);
+                        }
+                    }
+                    file.flush();
+                } finally {
+                    file.close();
+                }
+            }),
+            45000,
+            "Il2Cpp.perform(dump)"
+        );
+        return destination;
+    },
+
+    async dumpRuntimeBundle(dumpFileName: string, jsonFileName: string, directory: string): Promise<Record<string, unknown>> {
+        const dumpPath = `${directory}/${dumpFileName}`;
+        const jsonPath = `${directory}/${jsonFileName}`;
+        let classCount = 0;
+        let methodCount = 0;
+        let assemblyCount = 0;
+        let unityVersion = "";
+        let identifier = "";
+        let appVersion = "";
+        let moduleBaseStr = "0x0";
+        let moduleSize = 0;
+
+        await withTimeout(
+            Il2Cpp.perform(() => {
+                const mod = findIl2CppModule();
+                const baseAddr = mod.base;
+                moduleBaseStr = baseAddr.toString();
+                moduleSize = mod.size;
+                unityVersion = Il2Cpp.unityVersion;
+                identifier = Il2Cpp.application.identifier ?? "";
+                appVersion = Il2Cpp.application.version ?? "";
+
+                const dumpFile = new File(dumpPath, "w");
+                const classesOut: RuntimeClassExport[] = [];
+                const assembliesOut: string[] = [];
+
+                try {
+                    for (const assembly of Il2Cpp.domain.assemblies) {
+                        assemblyCount += 1;
+                        const asmName = assembly.name;
+                        assembliesOut.push(asmName);
+
+                        for (const klass of assembly.image.classes) {
+                            classCount += 1;
+                            dumpFile.write(`${klass}\n\n`);
+
+                            const fieldsOut: RuntimeFieldExport[] = [];
+                            for (const field of klass.fields) {
+                                fieldsOut.push({
+                                    name: field.name,
+                                    type: field.type.name,
+                                    offset: `0x${field.offset.toString(16)}`,
+                                    isStatic: field.isStatic
+                                });
+                            }
+
+                            const methodsOut: RuntimeMethodExport[] = [];
+                            for (const method of klass.methods) {
+                                methodCount += 1;
+                                let rvaHex = "0x0";
+                                let vaHex = "0x0";
+                                try {
+                                    const va = method.virtualAddress;
+                                    if (!va.isNull()) {
+                                        vaHex = va.toString();
+                                        if (va.compare(baseAddr) >= 0) {
+                                            rvaHex = va.sub(baseAddr).toString();
+                                        }
+                                    }
+                                } catch (_) {
+                                    // Abstract or generic methods may have no materialized address.
+                                }
+
+                                const paramsOut: { name: string; type: string }[] = [];
+                                try {
+                                    for (const param of method.parameters) {
+                                        paramsOut.push({
+                                            name: param.name,
+                                            type: param.type.name
+                                        });
+                                    }
+                                } catch (_) {
+                                    // Ignore unreadable parameter metadata.
+                                }
+
+                                methodsOut.push({
+                                    name: method.name,
+                                    rva: rvaHex,
+                                    va: vaHex,
+                                    returnType: method.returnType.name,
+                                    parameters: paramsOut,
+                                    isStatic: method.isStatic
+                                });
+                            }
+
+                            classesOut.push({
+                                assembly: asmName,
+                                namespace: klass.namespace ?? "",
+                                name: klass.name,
+                                fullName: klass.fullName,
+                                isEnum: klass.isEnum,
+                                isValueType: klass.isValueType,
+                                isInterface: klass.isInterface,
+                                fields: fieldsOut,
+                                methods: methodsOut
+                            });
+                        }
+                    }
+                    dumpFile.flush();
+                } finally {
+                    dumpFile.close();
+                }
+
+                const jsonFile = new File(jsonPath, "w");
+                try {
+                    jsonFile.write(
+                        JSON.stringify({
+                            identifier,
+                            version: appVersion,
+                            unityVersion,
+                            arch: Process.arch,
+                            pointerSize: Process.pointerSize,
+                            moduleBase: moduleBaseStr,
+                            moduleSize,
+                            assemblies: assembliesOut,
+                            classes: classesOut
+                        })
+                    );
+                    jsonFile.flush();
+                } finally {
+                    jsonFile.close();
+                }
+            }),
+            45000,
+            "Il2Cpp.perform(dumpRuntimeBundle)"
+        );
+
+        return {
+            dumpPath,
+            jsonPath,
+            identifier,
+            version: appVersion,
+            unityVersion,
+            moduleBase: moduleBaseStr,
+            moduleSize,
+            assemblyCount,
+            classCount,
+            methodCount
+        };
     }
 };

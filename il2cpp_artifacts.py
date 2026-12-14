@@ -108,6 +108,38 @@ def extract_metadata_strings(metadata_path: Path, limit: int = 25000) -> list[di
     return results
 
 
+def find_and_extract_metadata_in_bytes(blob: bytes) -> tuple[bytes, int] | None:
+    """Scan a raw memory buffer for a valid IL2CPP global-metadata.dat image and return trimmed bytes + version."""
+    magic = b"\xaf\x1b\xb1\xfa"
+    pos = 0
+    while True:
+        idx = blob.find(magic, pos)
+        if idx == -1 or idx + 256 > len(blob):
+            return None
+        version = struct.unpack_from("<i", blob, idx + 4)[0]
+        if version in (24, 27, 29, 31, 39):
+            pair_count = 32 if version == 24 else 31
+            entry_bytes = 12 if version == 39 else 8
+            header_bytes = 8 + pair_count * entry_bytes
+            if idx + header_bytes <= len(blob):
+                max_end = header_bytes
+                valid_pairs = 0
+                ok = True
+                for i in range(pair_count):
+                    off, sz = struct.unpack_from("<II", blob, idx + 8 + i * entry_bytes)
+                    if sz > 0:
+                        if off < header_bytes or off > 0x10000000 or sz > 0x10000000:
+                            ok = False
+                            break
+                        end = off + sz
+                        if end > max_end:
+                            max_end = end
+                        valid_pairs += 1
+                if ok and valid_pairs >= 4 and idx + max_end <= len(blob):
+                    return blob[idx : idx + max_end], version
+        pos = idx + 1
+
+
 def parse_static_il2cpp_metadata(metadata_path: Path) -> dict[str, object] | None:
     """Parse unencrypted global-metadata.dat (v24/v27/v29/v31/v39) into a runtime-compatible bundle."""
     if not metadata_path.is_file():
