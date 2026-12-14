@@ -295,7 +295,12 @@ def scan_devices(adb_path: Path, extra_ports: tuple[int, ...] = ()) -> list[Devi
 
     devices: list[DeviceInfo] = []
     for serial in serials:
+        state = adb(adb_path, serial, "get-state", timeout=5, check=False).stdout.strip()
+        if state != "device":
+            continue
         abi_raw = adb(adb_path, serial, "shell", "getprop ro.product.cpu.abi", timeout=8, check=False).stdout.strip()
+        if not abi_raw:
+            continue
         abilist_raw = adb(adb_path, serial, "shell", "getprop ro.product.cpu.abilist", timeout=8, check=False).stdout.strip()
         android_ver = adb(adb_path, serial, "shell", "getprop ro.build.version.release", timeout=8, check=False).stdout.strip()
         is_rooted = detect_root_method(adb_path, serial, force_refresh=True) is not None

@@ -118,35 +118,67 @@ def find_and_extract_metadata_in_bytes(
     min_bytes: int = MIN_METADATA_BYTES,
     min_pairs: int = 10,
 ) -> tuple[bytes, int] | None:
-    """Scan a raw memory buffer for a valid IL2CPP global-metadata.dat image and return trimmed bytes + version."""
+    """Scan a raw memory buffer for a valid IL2CPP global-metadata.dat (standard or wiped-magic) and return trimmed bytes + version."""
+    def check_header(idx: int, wiped: bool) -> tuple[bytes, int] | None:
+        if idx + 256 > len(blob):
+            return None
+        version = struct.unpack_from("<i", blob, idx + 4)[0]
+        if version not in (24, 27, 29, 31, 39):
+            if not wiped:
+                return None
+            first_off = struct.unpack_from("<I", blob, idx + 8)[0]
+            version = 24 if first_off == 264 else (29 if first_off == 256 else (39 if first_off == 380 else 0))
+            if not version:
+                return None
+        pair_count = 32 if version == 24 else 31
+        entry_bytes = 12 if version == 39 else 8
+        header_bytes = 8 + pair_count * entry_bytes
+        if idx + header_bytes > len(blob):
+            return None
+        if wiped and struct.unpack_from("<I", blob, idx + 8)[0] != header_bytes:
+            return None
+        max_end = header_bytes
+        valid_pairs = 0
+        for i in range(pair_count):
+            off, sz = struct.unpack_from("<II", blob, idx + 8 + i * entry_bytes)
+            if sz > 0:
+                if off < header_bytes or off > MAX_METADATA_BYTES or sz > MAX_METADATA_BYTES:
+                    return None
+                end = off + sz
+                if end > max_end:
+                    max_end = end
+                valid_pairs += 1
+        if valid_pairs >= min_pairs and max_end >= min_bytes and idx + max_end <= len(blob):
+            out = bytearray(blob[idx : idx + max_end])
+            if wiped:
+                struct.pack_into("<II", out, 0, 0xFAB11BAF, version)
+            return bytes(out), version
+        return None
+
+    # Pass 1: standard magic 0xFAB11BAF
     magic = b"\xaf\x1b\xb1\xfa"
     pos = 0
     while True:
         idx = blob.find(magic, pos)
         if idx == -1 or idx + 256 > len(blob):
-            return None
-        version = struct.unpack_from("<i", blob, idx + 4)[0]
-        if version in (24, 27, 29, 31, 39):
-            pair_count = 32 if version == 24 else 31
-            entry_bytes = 12 if version == 39 else 8
-            header_bytes = 8 + pair_count * entry_bytes
-            if idx + header_bytes <= len(blob):
-                max_end = header_bytes
-                valid_pairs = 0
-                ok = True
-                for i in range(pair_count):
-                    off, sz = struct.unpack_from("<II", blob, idx + 8 + i * entry_bytes)
-                    if sz > 0:
-                        if off < header_bytes or off > MAX_METADATA_BYTES or sz > MAX_METADATA_BYTES:
-                            ok = False
-                            break
-                        end = off + sz
-                        if end > max_end:
-                            max_end = end
-                        valid_pairs += 1
-                if ok and valid_pairs >= min_pairs and max_end >= min_bytes and idx + max_end <= len(blob):
-                    return blob[idx : idx + max_end], version
+            break
+        hit = check_header(idx, False)
+        if hit:
+            return hit
         pos = idx + 1
+
+    # Pass 2: wiped-magic metadata header (+8 == 256 / 264 / 380)
+    for pat in (b"\x00\x01\x00\x00", b"\x08\x01\x00\x00", b"\x7c\x01\x00\x00"):
+        pos = 8
+        while True:
+            idx = blob.find(pat, pos)
+            if idx == -1 or idx + 248 > len(blob):
+                break
+            hit = check_header(idx - 8, True)
+            if hit:
+                return hit
+            pos = idx + 4
+    return None
 
 
 def parse_static_il2cpp_metadata(metadata_path: Path) -> dict[str, object] | None:

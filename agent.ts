@@ -51,6 +51,13 @@ interface MergedRange {
     size: number;
 }
 
+function ptrDiff(hi: NativePointer, lo: NativePointer): number {
+    if (hi.compare(lo) < 0) {
+        return -1;
+    }
+    return Number(hi.sub(lo).toString());
+}
+
 function hasElfMagic(ptr: NativePointer): boolean {
     try {
         return ptr.readU32() === 0x464c457f;
@@ -81,10 +88,8 @@ function findIl2CppSpan(): Il2CppSpan {
         const modPath = direct.path;
         const nearby = Process.enumerateRanges("---").filter(r => {
             if (r.file && r.file.path === modPath) {
-                const distFromStart = r.base.compare(minBase) >= 0
-                    ? r.base.sub(minBase).toInt32()
-                    : minBase.sub(r.base).toInt32();
-                return distFromStart <= MAX_MODULE_SPAN;
+                const dist = r.base.compare(minBase) >= 0 ? ptrDiff(r.base, minBase) : ptrDiff(minBase, r.base);
+                return dist >= 0 && dist <= MAX_MODULE_SPAN;
             }
             return r.base.compare(minBase) >= 0 && r.base.compare(maxEnd) <= 0;
         });
@@ -93,7 +98,7 @@ function findIl2CppSpan(): Il2CppSpan {
                 minBase = r.base;
             }
             const rEnd = r.base.add(r.size);
-            if (rEnd.compare(maxEnd) > 0 && rEnd.sub(minBase).toInt32() <= MAX_MODULE_SPAN) {
+            if (rEnd.compare(maxEnd) > 0 && ptrDiff(rEnd, minBase) <= MAX_MODULE_SPAN) {
                 maxEnd = rEnd;
             }
         }
@@ -104,7 +109,7 @@ function findIl2CppSpan(): Il2CppSpan {
             path: direct.path,
             base: minBase,
             end: maxEnd,
-            size: maxEnd.sub(minBase).toInt32(),
+            size: ptrDiff(maxEnd, minBase),
             elfMachine,
             isHoudini
         };
@@ -123,12 +128,9 @@ function findIl2CppSpan(): Il2CppSpan {
         const rEnd = r.base.add(r.size);
         const rExec = r.protection.includes("x");
         const prev = clusters.length > 0 ? clusters[clusters.length - 1] : null;
-        if (
-            prev &&
-            r.base.compare(prev.end) >= 0 &&
-            r.base.sub(prev.end).toInt32() <= MAX_CLUSTER_GAP &&
-            rEnd.sub(prev.base).toInt32() <= MAX_MODULE_SPAN
-        ) {
+        const gap = prev ? ptrDiff(r.base, prev.end) : -1;
+        const nextSpan = prev ? ptrDiff(rEnd, prev.base) : -1;
+        if (prev && gap >= 0 && gap <= MAX_CLUSTER_GAP && nextSpan > 0 && nextSpan <= MAX_MODULE_SPAN) {
             if (rEnd.compare(prev.end) > 0) {
                 prev.end = rEnd;
             }
@@ -149,7 +151,7 @@ function findIl2CppSpan(): Il2CppSpan {
         clusters.find(c => c.hasExec) ??
         clusters[0];
 
-    const spanSize = chosen.end.sub(chosen.base).toInt32();
+    const spanSize = ptrDiff(chosen.end, chosen.base);
     if (spanSize <= 0 || spanSize > MAX_MODULE_SPAN) {
         throw new Error(`Invalid libil2cpp.so cluster span: ${spanSize}`);
     }
@@ -177,9 +179,9 @@ function getMergedReadableRanges(minSize = 4096): MergedRange[] {
         }
         const rEnd = r.base.add(r.size);
         const prev = merged.length > 0 ? merged[merged.length - 1] : null;
-        if (prev && r.base.equals(prev.end) && rEnd.sub(prev.base).toInt32() <= 512 * 1024 * 1024) {
+        if (prev && r.base.equals(prev.end) && ptrDiff(rEnd, prev.base) <= 512 * 1024 * 1024) {
             prev.end = rEnd;
-            prev.size = prev.end.sub(prev.base).toInt32();
+            prev.size = ptrDiff(prev.end, prev.base);
         } else {
             merged.push({ base: r.base, end: rEnd, size: r.size });
         }
@@ -428,7 +430,7 @@ rpc.exports = {
             try {
                 const matches = Memory.scanSync(range.base, range.size, "AF 1B B1 FA");
                 for (const match of matches) {
-                    const remaining = range.end.sub(match.address).toInt32();
+                    const remaining = ptrDiff(range.end, match.address);
                     const res = validateMetadataAt(match.address, remaining, false);
                     if (res !== null) {
                         const stats = writeBytesChunked(destination, match.address, res.size);
@@ -458,11 +460,11 @@ rpc.exports = {
                 try {
                     const matches = Memory.scanSync(range.base, range.size, pat);
                     for (const match of matches) {
-                        if (match.address.sub(range.base).toInt32() < 8) {
+                        if (ptrDiff(match.address, range.base) < 8) {
                             continue;
                         }
                         const headerBase = match.address.sub(8);
-                        const remaining = range.end.sub(headerBase).toInt32();
+                        const remaining = ptrDiff(range.end, headerBase);
                         const res = validateMetadataAt(headerBase, remaining, true);
                         if (res !== null) {
                             const patch = new Uint8Array(8);
@@ -567,7 +569,7 @@ rpc.exports = {
                     if (!isReadablePtr(begin) || end.compare(begin) <= 0) {
                         continue;
                     }
-                    const byteSpan = end.sub(begin).toInt32();
+                    const byteSpan = ptrDiff(end, begin);
                     const count = Math.floor(byteSpan / ptrSize);
                     if (count < 2 || count > 600) {
                         continue;
@@ -639,8 +641,8 @@ rpc.exports = {
                 findAnchorImage("Assembly-CSharp.dll", "Assembly-CSharp") ??
                 findAnchorImage("UnityEngine.CoreModule.dll", "UnityEngine.CoreModule");
             if (anchor) {
-                const scanStart = anchor.imagePtr.sub(Math.min(24576, anchor.imagePtr.sub(anchor.range.base).toInt32()));
-                const scanEnd = anchor.imagePtr.add(Math.min(49152, anchor.range.end.sub(anchor.imagePtr).toInt32()));
+                const scanStart = anchor.imagePtr.sub(Math.min(24576, ptrDiff(anchor.imagePtr, anchor.range.base)));
+                const scanEnd = anchor.imagePtr.add(Math.min(49152, ptrDiff(anchor.range.end, anchor.imagePtr)));
                 for (let cur = scanStart; cur.compare(scanEnd.sub(ptrSize * 2)) <= 0; cur = cur.add(ptrSize)) {
                     const parsed = tryParseImageAt(cur);
                     if (parsed && readSafeAscii(cur.add(ptrSize).readPointer(), 140) === parsed.shortName) {
