@@ -32,7 +32,8 @@ const IL2CPP_METADATA_MAGIC = 0xfab11baf;
 const SUPPORTED_METADATA_VERSIONS = new Set([24, 27, 29, 31, 39]);
 const MAX_MODULE_SPAN = 512 * 1024 * 1024;
 const MAX_CLUSTER_GAP = 16 * 1024 * 1024;
-const MAX_METADATA_BYTES = 160 * 1024 * 1024;
+const MIN_METADATA_BYTES = 131072;
+const MAX_METADATA_BYTES = 200 * 1024 * 1024;
 
 interface Il2CppSpan {
     name: string;
@@ -321,7 +322,7 @@ function validateMetadataAt(
                 validPairs += 1;
             }
         }
-        if (validPairs < 4 || maxEnd > remainingBytes || maxEnd > MAX_METADATA_BYTES) {
+        if (validPairs < 10 || maxEnd < MIN_METADATA_BYTES || maxEnd > remainingBytes || maxEnd > MAX_METADATA_BYTES) {
             return null;
         }
         return { size: maxEnd, version, wipedMagic };
@@ -490,12 +491,17 @@ rpc.exports = {
     },
 
     // Version-agnostic live Il2CppImage + Il2CppClass + FieldInfo + MethodInfo memory walker.
-    // Executes zero target instructions, so it works on BlueStacks Houdini and custom metadata builds.
-    dumpLiveClassesFromMemory(dumpFileName: string, jsonFileName: string, directory: string): Record<string, unknown> {
+    // Uses optional ELF .dynsym/.bss hints first, then falls back to readable heap scanning.
+    dumpLiveClassesFromMemory(
+        dumpFileName: string,
+        jsonFileName: string,
+        directory: string,
+        bssHints?: { corlibRvas?: number[]; assembliesRvas?: number[]; typeTableRvas?: number[]; domainRvas?: number[] }
+    ): Record<string, unknown> {
         const span = findIl2CppSpan();
         const ptrSize = Process.pointerSize;
         const ranges = getMergedReadableRanges(4096);
-        const rwRanges = Process.enumerateRanges("rw-").filter(r => r.size >= 4096 && r.size <= 256 * 1024 * 1024);
+        const searchRanges = ranges.filter(r => r.size <= 256 * 1024 * 1024);
 
         function isReadablePtr(p: NativePointer): boolean {
             if (p.isNull() || p.compare(0x10000) < 0) {
@@ -504,12 +510,106 @@ rpc.exports = {
             return Process.findRangeByAddress(p) !== null;
         }
 
+        function tryParseImageAt(imgPtr: NativePointer): { ptr: NativePointer; name: string; shortName: string } | null {
+            if (!isReadablePtr(imgPtr)) {
+                return null;
+            }
+            try {
+                const pName = imgPtr.readPointer();
+                const nameStr = readSafeAscii(pName, 140);
+                if (!nameStr || !nameStr.endsWith(".dll") || nameStr.length < 5) {
+                    return null;
+                }
+                const shortExpected = nameStr.slice(0, -4);
+                const pShort = imgPtr.add(ptrSize).readPointer();
+                const shortStr = readSafeAscii(pShort, 140);
+                if (shortStr === shortExpected) {
+                    return { ptr: imgPtr, name: nameStr, shortName: shortExpected };
+                }
+                return { ptr: imgPtr, name: nameStr, shortName: shortExpected };
+            } catch (_) {
+                return null;
+            }
+        }
+
+        const images: { ptr: NativePointer; name: string; shortName: string }[] = [];
+        const seenImages = new Set<string>();
+        const addImage = (img: { ptr: NativePointer; name: string; shortName: string } | null): void => {
+            if (!img) {
+                return;
+            }
+            const k = img.ptr.toString();
+            if (!seenImages.has(k)) {
+                seenImages.add(k);
+                images.push(img);
+            }
+        };
+
+        // Strategy 1: Resolve s_Assemblies and s_Corlib directly from ELF .dynsym/.bss hints
+        const hints = bssHints ?? {};
+        for (const rva of hints.assembliesRvas ?? []) {
+            if (rva <= 0 || rva >= span.size) {
+                continue;
+            }
+            const slot = span.base.add(rva);
+            const candidates = [slot];
+            try {
+                const deref = slot.readPointer();
+                if (isReadablePtr(deref)) {
+                    candidates.push(deref);
+                }
+            } catch (_) {}
+
+            for (const vecPtr of candidates) {
+                try {
+                    const begin = vecPtr.readPointer();
+                    const end = vecPtr.add(ptrSize).readPointer();
+                    if (!isReadablePtr(begin) || end.compare(begin) <= 0) {
+                        continue;
+                    }
+                    const byteSpan = end.sub(begin).toInt32();
+                    const count = Math.floor(byteSpan / ptrSize);
+                    if (count < 2 || count > 600) {
+                        continue;
+                    }
+                    for (let i = 0; i < count; i++) {
+                        const asmPtr = begin.add(i * ptrSize).readPointer();
+                        if (!isReadablePtr(asmPtr)) {
+                            continue;
+                        }
+                        const img0 = tryParseImageAt(asmPtr.readPointer());
+                        if (img0) {
+                            addImage(img0);
+                            continue;
+                        }
+                        const img1 = tryParseImageAt(asmPtr.add(ptrSize).readPointer());
+                        addImage(img1);
+                    }
+                } catch (_) {}
+            }
+        }
+
+        for (const rva of hints.corlibRvas ?? []) {
+            if (rva <= 0 || rva >= span.size) {
+                continue;
+            }
+            try {
+                const slot = span.base.add(rva);
+                const p1 = slot.readPointer();
+                addImage(tryParseImageAt(p1));
+                if (isReadablePtr(p1)) {
+                    addImage(tryParseImageAt(p1.readPointer()));
+                }
+            } catch (_) {}
+        }
+
+        // Strategy 2: Scan all readable ranges (including r--) for mscorlib.dll / Assembly-CSharp.dll Il2CppImage
         function findAnchorImage(dllName: string, shortName: string): { imagePtr: NativePointer; range: MergedRange } | null {
             const hexPat = Array.from(dllName + "\0")
                 .map(c => c.charCodeAt(0).toString(16).padStart(2, "0").toUpperCase())
                 .join(" ");
             const strAddrs: NativePointer[] = [];
-            for (const r of ranges) {
+            for (const r of searchRanges) {
                 try {
                     for (const m of Memory.scanSync(r.base, r.size, hexPat)) {
                         strAddrs.push(m.address);
@@ -518,18 +618,13 @@ rpc.exports = {
             }
             for (const sAddr of strAddrs) {
                 const pPat = formatPointerPattern(sAddr, ptrSize);
-                for (const r of rwRanges) {
+                for (const r of searchRanges) {
                     try {
                         for (const m of Memory.scanSync(r.base, r.size, pPat)) {
                             const shortPtr = m.address.add(ptrSize).readPointer();
                             const s2 = readSafeAscii(shortPtr, 128);
                             if (s2 === shortName) {
-                                const mergedR = ranges.find(mr => m.address.compare(mr.base) >= 0 && m.address.compare(mr.end) < 0) ?? {
-                                    base: r.base,
-                                    end: r.base.add(r.size),
-                                    size: r.size
-                                };
-                                return { imagePtr: m.address, range: mergedR };
+                                return { imagePtr: m.address, range: r };
                             }
                         }
                     } catch (_) {}
@@ -538,40 +633,25 @@ rpc.exports = {
             return null;
         }
 
-        const anchor =
-            findAnchorImage("mscorlib.dll", "mscorlib") ??
-            findAnchorImage("Assembly-CSharp.dll", "Assembly-CSharp");
-        if (!anchor) {
-            return { found: false, reason: "Could not locate Il2CppImage structures in memory." };
-        }
-
-        // Collect all Il2CppImage entries in the s_Images region around the anchor
-        const scanStart = anchor.imagePtr.sub(Math.min(24576, anchor.imagePtr.sub(anchor.range.base).toInt32()));
-        const scanEnd = anchor.imagePtr.add(Math.min(49152, anchor.range.end.sub(anchor.imagePtr).toInt32()));
-        const images: { ptr: NativePointer; name: string; shortName: string }[] = [];
-        const seenImages = new Set<string>();
-
-        for (let cur = scanStart; cur.compare(scanEnd.sub(ptrSize * 2)) <= 0; cur = cur.add(ptrSize)) {
-            try {
-                const pName = cur.readPointer();
-                const nameStr = readSafeAscii(pName, 140);
-                if (!nameStr || !nameStr.endsWith(".dll")) {
-                    continue;
-                }
-                const pShort = cur.add(ptrSize).readPointer();
-                const shortStr = readSafeAscii(pShort, 140);
-                if (shortStr === nameStr.slice(0, -4)) {
-                    const key = cur.toString();
-                    if (!seenImages.has(key)) {
-                        seenImages.add(key);
-                        images.push({ ptr: cur, name: nameStr, shortName: shortStr });
+        if (images.length === 0) {
+            const anchor =
+                findAnchorImage("mscorlib.dll", "mscorlib") ??
+                findAnchorImage("Assembly-CSharp.dll", "Assembly-CSharp") ??
+                findAnchorImage("UnityEngine.CoreModule.dll", "UnityEngine.CoreModule");
+            if (anchor) {
+                const scanStart = anchor.imagePtr.sub(Math.min(24576, anchor.imagePtr.sub(anchor.range.base).toInt32()));
+                const scanEnd = anchor.imagePtr.add(Math.min(49152, anchor.range.end.sub(anchor.imagePtr).toInt32()));
+                for (let cur = scanStart; cur.compare(scanEnd.sub(ptrSize * 2)) <= 0; cur = cur.add(ptrSize)) {
+                    const parsed = tryParseImageAt(cur);
+                    if (parsed && readSafeAscii(cur.add(ptrSize).readPointer(), 140) === parsed.shortName) {
+                        addImage(parsed);
                     }
                 }
-            } catch (_) {}
+            }
         }
 
         if (images.length === 0) {
-            return { found: false, reason: "No Il2CppImage descriptors matched." };
+            return { found: false, reason: "Could not locate Il2CppImage structures in memory." };
         }
 
         // Auto-detect FieldInfo / MethodInfo struct offsets inside Il2CppClass
@@ -599,7 +679,6 @@ rpc.exports = {
                     if (!isReadablePtr(ptr)) {
                         continue;
                     }
-                    // Check if ptr is FieldInfo* (ptr.parent == klassPtr)
                     if (detectedFieldsOff === -1) {
                         const fName = readSafeAscii(ptr.readPointer(), 120);
                         const fParent = ptr.add(fieldParentOff).readPointer();
@@ -607,7 +686,6 @@ rpc.exports = {
                             detectedFieldsOff = off;
                         }
                     }
-                    // Check if ptr is MethodInfo** (ptr[0]->klass == klassPtr)
                     if (detectedMethodsOff === -1) {
                         const m0 = ptr.readPointer();
                         if (isReadablePtr(m0)) {
@@ -638,139 +716,179 @@ rpc.exports = {
         const jsonPath = `${directory}/${jsonFileName}`;
         const dumpFile = new File(dumpPath, "w");
         const seenClasses = new Set<string>();
+        const imageMap = new Map<string, string>();
+        for (const img of images) {
+            assembliesOut.push(img.shortName);
+            imageMap.set(img.ptr.toString(), img.shortName);
+        }
+
         let methodTotal = 0;
+        const processClassPtr = (klassPtr: NativePointer, asmShortName: string, asmFullName: string): void => {
+            const kKey = klassPtr.toString();
+            if (seenClasses.has(kKey)) {
+                return;
+            }
+            let clsName: string | null = null;
+            let clsNs: string | null = null;
+            try {
+                clsName = readSafeAscii(klassPtr.add(nameOff).readPointer(), 160);
+                clsNs = readSafeAscii(klassPtr.add(nsOff).readPointer(), 160);
+            } catch (_) {
+                return;
+            }
+            if (!clsName || clsName.length === 0 || clsNs === null) {
+                return;
+            }
+            seenClasses.add(kKey);
+
+            if (detectedFieldsOff === -1 || detectedMethodsOff === -1) {
+                tryCalibrateClass(klassPtr);
+            }
+
+            const fieldsOut: RuntimeFieldExport[] = [];
+            if (detectedFieldsOff !== -1) {
+                try {
+                    const fPtr = klassPtr.add(detectedFieldsOff).readPointer();
+                    if (isReadablePtr(fPtr)) {
+                        for (let fi = 0; fi < 512; fi++) {
+                            const entry = fPtr.add(fi * fieldStride);
+                            const parent = entry.add(fieldParentOff).readPointer();
+                            if (!parent.equals(klassPtr)) {
+                                break;
+                            }
+                            const fname = readSafeAscii(entry.readPointer(), 140);
+                            if (!fname) {
+                                break;
+                            }
+                            const foff = entry.add(fieldOffsetPos).readS32();
+                            fieldsOut.push({
+                                name: fname,
+                                type: "System.Object",
+                                offset: `0x${Math.max(0, foff).toString(16)}`,
+                                isStatic: foff < 0
+                            });
+                        }
+                    }
+                } catch (_) {}
+            }
+
+            const methodsOut: RuntimeMethodExport[] = [];
+            if (detectedMethodsOff !== -1) {
+                try {
+                    const mListPtr = klassPtr.add(detectedMethodsOff).readPointer();
+                    if (isReadablePtr(mListPtr)) {
+                        for (let mi = 0; mi < 1024; mi++) {
+                            const mPtr = mListPtr.add(mi * ptrSize).readPointer();
+                            if (!isReadablePtr(mPtr)) {
+                                break;
+                            }
+                            const mKlass = mPtr.add(detectedMethodKlassOff).readPointer();
+                            if (!mKlass.equals(klassPtr)) {
+                                break;
+                            }
+                            const mName = readSafeAscii(mPtr.add(detectedMethodNameOff).readPointer(), 160);
+                            if (!mName) {
+                                break;
+                            }
+                            let vaHex = "0x0";
+                            let rvaHex = "0x0";
+                            try {
+                                const codePtr = mPtr.readPointer();
+                                if (!codePtr.isNull() && codePtr.compare(span.base) >= 0 && codePtr.compare(span.end) < 0) {
+                                    vaHex = codePtr.toString();
+                                    rvaHex = codePtr.sub(span.base).toString();
+                                }
+                            } catch (_) {}
+                            methodTotal += 1;
+                            methodsOut.push({
+                                name: mName,
+                                rva: rvaHex,
+                                va: vaHex,
+                                returnType: "System.Void",
+                                parameters: [],
+                                isStatic: false
+                            });
+                        }
+                    }
+                } catch (_) {}
+            }
+
+            const fullName = clsNs ? `${clsNs}.${clsName}` : clsName;
+            dumpFile.write(`// Image: ${asmFullName}\n`);
+            if (clsNs) {
+                dumpFile.write(`// Namespace: ${clsNs}\n`);
+            }
+            dumpFile.write(`class ${fullName}\n{\n`);
+            for (const fld of fieldsOut) {
+                dumpFile.write(`    ${fld.type} ${fld.name}; // ${fld.offset}\n`);
+            }
+            for (const mtd of methodsOut) {
+                dumpFile.write(`    ${mtd.returnType} ${mtd.name}(); // RVA: ${mtd.rva}\n`);
+            }
+            dumpFile.write(`}\n\n`);
+
+            classesOut.push({
+                assembly: asmShortName,
+                namespace: clsNs,
+                name: clsName,
+                fullName,
+                isEnum: false,
+                isValueType: false,
+                isInterface: false,
+                fields: fieldsOut,
+                methods: methodsOut
+            });
+        };
 
         try {
-            for (const img of images) {
-                assembliesOut.push(img.shortName);
-                const imgPat = formatPointerPattern(img.ptr, ptrSize);
-                const candidates: NativePointer[] = [];
+            // Walk s_TypeInfoDefinitionTable candidates from ELF .bss hints if present
+            for (const rva of hints.typeTableRvas ?? []) {
+                if (rva <= 0 || rva >= span.size) {
+                    continue;
+                }
+                try {
+                    const slot = span.base.add(rva);
+                    for (const tblPtr of [slot.readPointer()]) {
+                        if (!isReadablePtr(tblPtr)) {
+                            continue;
+                        }
+                        let matched = 0;
+                        for (let ti = 0; ti < 150000; ti++) {
+                            const kPtr = tblPtr.add(ti * ptrSize).readPointer();
+                            if (kPtr.isNull()) {
+                                continue;
+                            }
+                            if (!isReadablePtr(kPtr)) {
+                                if (ti > 16 && matched === 0) {
+                                    break;
+                                }
+                                continue;
+                            }
+                            const imgP = kPtr.readPointer();
+                            const asmName = imageMap.get(imgP.toString());
+                            if (asmName) {
+                                matched += 1;
+                                processClassPtr(kPtr, asmName, `${asmName}.dll`);
+                            } else if (ti > 16 && matched === 0) {
+                                break;
+                            }
+                        }
+                    }
+                } catch (_) {}
+            }
 
-                for (const r of rwRanges) {
+            // Also scan readable heap for Il2CppClass* entries referencing each Il2CppImage*
+            const rwAndRoScan = searchRanges.filter(r => !r.base.equals(span.base));
+            for (const img of images) {
+                const imgPat = formatPointerPattern(img.ptr, ptrSize);
+                for (const r of rwAndRoScan) {
                     try {
                         for (const m of Memory.scanSync(r.base, r.size, imgPat)) {
                             if (!m.address.equals(img.ptr)) {
-                                candidates.push(m.address);
+                                processClassPtr(m.address, img.shortName, img.name);
                             }
                         }
                     } catch (_) {}
-                }
-
-                for (const klassPtr of candidates) {
-                    const kKey = klassPtr.toString();
-                    if (seenClasses.has(kKey)) {
-                        continue;
-                    }
-                    let clsName: string | null = null;
-                    let clsNs: string | null = null;
-                    try {
-                        clsName = readSafeAscii(klassPtr.add(nameOff).readPointer(), 160);
-                        clsNs = readSafeAscii(klassPtr.add(nsOff).readPointer(), 160);
-                    } catch (_) {
-                        continue;
-                    }
-                    if (!clsName || clsName.length === 0 || clsNs === null) {
-                        continue;
-                    }
-                    seenClasses.add(kKey);
-
-                    if (detectedFieldsOff === -1 || detectedMethodsOff === -1) {
-                        tryCalibrateClass(klassPtr);
-                    }
-
-                    const fieldsOut: RuntimeFieldExport[] = [];
-                    if (detectedFieldsOff !== -1) {
-                        try {
-                            const fPtr = klassPtr.add(detectedFieldsOff).readPointer();
-                            if (isReadablePtr(fPtr)) {
-                                for (let fi = 0; fi < 512; fi++) {
-                                    const entry = fPtr.add(fi * fieldStride);
-                                    const parent = entry.add(fieldParentOff).readPointer();
-                                    if (!parent.equals(klassPtr)) {
-                                        break;
-                                    }
-                                    const fname = readSafeAscii(entry.readPointer(), 140);
-                                    if (!fname) {
-                                        break;
-                                    }
-                                    const foff = entry.add(fieldOffsetPos).readS32();
-                                    fieldsOut.push({
-                                        name: fname,
-                                        type: "System.Object",
-                                        offset: `0x${Math.max(0, foff).toString(16)}`,
-                                        isStatic: foff < 0
-                                    });
-                                }
-                            }
-                        } catch (_) {}
-                    }
-
-                    const methodsOut: RuntimeMethodExport[] = [];
-                    if (detectedMethodsOff !== -1) {
-                        try {
-                            const mListPtr = klassPtr.add(detectedMethodsOff).readPointer();
-                            if (isReadablePtr(mListPtr)) {
-                                for (let mi = 0; mi < 1024; mi++) {
-                                    const mPtr = mListPtr.add(mi * ptrSize).readPointer();
-                                    if (!isReadablePtr(mPtr)) {
-                                        break;
-                                    }
-                                    const mKlass = mPtr.add(detectedMethodKlassOff).readPointer();
-                                    if (!mKlass.equals(klassPtr)) {
-                                        break;
-                                    }
-                                    const mName = readSafeAscii(mPtr.add(detectedMethodNameOff).readPointer(), 160);
-                                    if (!mName) {
-                                        break;
-                                    }
-                                    let vaHex = "0x0";
-                                    let rvaHex = "0x0";
-                                    try {
-                                        const codePtr = mPtr.readPointer();
-                                        if (!codePtr.isNull() && codePtr.compare(span.base) >= 0 && codePtr.compare(span.end) < 0) {
-                                            vaHex = codePtr.toString();
-                                            rvaHex = codePtr.sub(span.base).toString();
-                                        }
-                                    } catch (_) {}
-                                    methodTotal += 1;
-                                    methodsOut.push({
-                                        name: mName,
-                                        rva: rvaHex,
-                                        va: vaHex,
-                                        returnType: "System.Void",
-                                        parameters: [],
-                                        isStatic: false
-                                    });
-                                }
-                            }
-                        } catch (_) {}
-                    }
-
-                    const fullName = clsNs ? `${clsNs}.${clsName}` : clsName;
-                    dumpFile.write(`// Image: ${img.name}\n`);
-                    if (clsNs) {
-                        dumpFile.write(`// Namespace: ${clsNs}\n`);
-                    }
-                    dumpFile.write(`class ${fullName}\n{\n`);
-                    for (const fld of fieldsOut) {
-                        dumpFile.write(`    ${fld.type} ${fld.name}; // ${fld.offset}\n`);
-                    }
-                    for (const mtd of methodsOut) {
-                        dumpFile.write(`    ${mtd.returnType} ${mtd.name}(); // RVA: ${mtd.rva}\n`);
-                    }
-                    dumpFile.write(`}\n\n`);
-
-                    classesOut.push({
-                        assembly: img.shortName,
-                        namespace: clsNs,
-                        name: clsName,
-                        fullName,
-                        isEnum: false,
-                        isValueType: false,
-                        isInterface: false,
-                        fields: fieldsOut,
-                        methods: methodsOut
-                    });
                 }
             }
             dumpFile.flush();

@@ -34,7 +34,7 @@ from adb_discovery import (
     scan_devices,
 )
 from deobfuscate_dump import detect_obfuscation, generate_outputs
-from elf_reconstructor import ElfInspection, inspect_elf, reconstruct_elf_from_memory
+from elf_reconstructor import ElfInspection, extract_il2cpp_bss_candidates, inspect_elf, reconstruct_elf_from_memory
 from il2cpp_artifacts import (
     find_and_extract_metadata_in_bytes,
     generate_dummy_dlls,
@@ -639,11 +639,41 @@ def runtime_dump(
     mod_res: dict[str, object] = {}
     meta_mem_res: dict[str, object] = {"found": False}
     bundle_res: dict[str, object] | None = None
+    dump_cs_path = run_dir / "dump.cs"
+    runtime_json_path: Path | None = None
+    raw_so_path = run_dir / "_libil2cpp_mem.so"
+    reconstructed_so = run_dir / "libil2cpp.so"
+    elf_info: ElfInspection | None = None
+    bss_hints: dict[str, list[int]] = {}
 
     try:
         progress_cb(45, "DUMPING MEMORY")
         emit("DUMP", "INFO", "Dumping libil2cpp.so directly from runtime memory...")
         mod_res = dict(_call_with_timeout(lambda: dict(script.exports_sync.dumpModule(so_file, target_dir)), 90, "libil2cpp.so memory dump"))
+
+        # Pull & reconstruct libil2cpp.so immediately so we can decode .dynsym/.bss hints while Frida stays attached.
+        _pull_remote_file(adb_path, serial, str(mod_res["path"]), raw_so_path, so_file)
+        progress_cb(54, "RECONSTRUCTING ELF")
+        emit("DUMP", "INFO", "Reconstructing ELF program headers & dynamic sections for IDA/Ghidra...")
+        runtime_base_int = int(str(mod_res.get("base") or "0"), 16)
+        try:
+            elf_info = reconstruct_elf_from_memory(
+                raw_so_path,
+                reconstructed_so,
+                runtime_base=runtime_base_int,
+            )
+            emit(
+                "ARCH",
+                "SUCCESS" if elf_info.is_valid else "INFO",
+                f"ELF reconstructed: {elf_info.architecture} | Segments: {elf_info.load_segments} | Sections: {elf_info.shnum} | Dynamic symbols: {elf_info.dynamic_symbols}",
+            )
+            bss_hints = extract_il2cpp_bss_candidates(reconstructed_so)
+        except Exception as elf_err:
+            emit("ARCH", "INFO", f"Runtime ELF header repair skipped ({elf_err}); keeping extracted APK libil2cpp.so if available.")
+            if not reconstructed_so.is_file():
+                raw_so_path.replace(reconstructed_so)
+        finally:
+            raw_so_path.unlink(missing_ok=True)
 
         if need_metadata_from_mem:
             emit("DUMP", "INFO", "Scanning process memory for decrypted global-metadata.dat...")
@@ -655,7 +685,7 @@ def runtime_dump(
                 )
             )
 
-        progress_cb(62, "GENERATING DUMP.CS")
+        progress_cb(64, "GENERATING DUMP.CS")
         if info.get("isHoudini"):
             emit("INFO", "INFO", "Houdini binary translation detected (x86_64 host running ARM64/ARM); skipping direct Il2Cpp.perform.")
         else:
@@ -680,12 +710,13 @@ def runtime_dump(
                     f"Live Il2Cpp.perform skipped ({il2cpp_err}); continuing with reconstructed libil2cpp.so + recovered metadata.",
                 )
 
-        if not bundle_res and (need_metadata_from_mem and not meta_mem_res.get("found") or info.get("isHoudini")):
-            emit("DUMP", "INFO", "Walking live Il2CppImage/Il2CppClass structures directly from runtime memory...")
+        if not bundle_res and ((need_metadata_from_mem and not meta_mem_res.get("found")) or info.get("isHoudini")):
+            hint_count = sum(len(v) for v in bss_hints.values())
+            emit("DUMP", "INFO", f"Walking live Il2CppImage/Il2CppClass structures from runtime memory ({hint_count} ELF .bss hints)...")
             try:
                 walk_res = dict(
                     _call_with_timeout(
-                        lambda: dict(script.exports_sync.dumpLiveClassesFromMemory(dump_file, json_file, target_dir)),
+                        lambda: dict(script.exports_sync.dumpLiveClassesFromMemory(dump_file, json_file, target_dir, bss_hints)),
                         120,
                         "Live memory class walk",
                     )
@@ -714,13 +745,7 @@ def runtime_dump(
         except Exception:
             pass
 
-    progress_cb(74, "PULLING ARTIFACTS")
-    dump_cs_path = run_dir / "dump.cs"
-    runtime_json_path: Path | None = None
-    raw_so_path = run_dir / "_libil2cpp_mem.so"
-
-    _pull_remote_file(adb_path, serial, str(mod_res["path"]), raw_so_path, so_file)
-
+    progress_cb(78, "PULLING ARTIFACTS")
     if meta_mem_res.get("found"):
         mem_meta_path = run_dir / "global-metadata.dat"
         _pull_remote_file(adb_path, serial, str(meta_mem_res["path"]), mem_meta_path, meta_file)
@@ -730,29 +755,6 @@ def runtime_dump(
         runtime_json_path = run_dir / "_runtime_symbols.json"
         _pull_remote_file(adb_path, serial, str(bundle_res["dumpPath"]), dump_cs_path, dump_file)
         _pull_remote_file(adb_path, serial, str(bundle_res["jsonPath"]), runtime_json_path, json_file)
-
-    progress_cb(82, "RECONSTRUCTING ELF")
-    emit("DUMP", "INFO", "Reconstructing ELF program headers & dynamic sections for IDA/Ghidra...")
-    runtime_base_int = int(str(mod_res.get("base") or "0"), 16)
-    reconstructed_so = run_dir / "libil2cpp.so"
-    elf_info: ElfInspection | None = None
-    try:
-        elf_info = reconstruct_elf_from_memory(
-            raw_so_path,
-            reconstructed_so,
-            runtime_base=runtime_base_int,
-        )
-        emit(
-            "ARCH",
-            "SUCCESS" if elf_info.is_valid else "INFO",
-            f"ELF reconstructed: {elf_info.architecture} | Segments: {elf_info.load_segments} | Sections: {elf_info.shnum} | Dynamic symbols: {elf_info.dynamic_symbols}",
-        )
-    except Exception as elf_err:
-        emit("ARCH", "INFO", f"Runtime ELF header repair skipped ({elf_err}); keeping extracted APK libil2cpp.so if available.")
-        if not reconstructed_so.is_file():
-            raw_so_path.replace(reconstructed_so)
-    finally:
-        raw_so_path.unlink(missing_ok=True)
 
     if need_metadata_from_mem and not meta_mem_res.get("found") and reconstructed_so.is_file():
         embedded = find_and_extract_metadata_in_bytes(reconstructed_so.read_bytes())

@@ -796,3 +796,225 @@ def reconstruct_elf_from_memory(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_bytes(buf)
     return inspect_elf(output_path)
+
+
+def parse_dynsym_exports(path: Path) -> dict[str, int]:
+    """Parse ELF32/ELF64 .dynsym + .dynstr via PT_DYNAMIC and return {symbol_name: vaddr_rva}."""
+    data = path.read_bytes()
+    if len(data) < 64 or data[:4] != ELF_MAGIC:
+        return {}
+
+    elf_class = data[4]
+    eh_fmt, _ = _ehdr_format(elf_class)
+    (
+        _ident,
+        _e_type,
+        _e_machine,
+        _e_version,
+        _e_entry,
+        e_phoff,
+        _e_shoff,
+        _e_flags,
+        _e_ehsize,
+        e_phentsize,
+        e_phnum,
+        _e_shentsize,
+        _e_shnum,
+        _e_shstrndx,
+    ) = struct.unpack_from(eh_fmt, data, 0)
+
+    _ph_fmt, ph_size = _phdr_format(elf_class)
+    ph_step = e_phentsize or ph_size
+    phdrs = [_unpack_phdr(elf_class, data, e_phoff + i * ph_step) for i in range(e_phnum)]
+    loads = [ph for ph in phdrs if ph["p_type"] == PT_LOAD]
+    min_vaddr = min((ph["p_vaddr"] for ph in loads), default=0)
+
+    dyn_ph = next((ph for ph in phdrs if ph["p_type"] == PT_DYNAMIC), None)
+    if not dyn_ph or dyn_ph["p_offset"] >= len(data):
+        return {}
+
+    dyn_fmt, dyn_step = _dyn_format(elf_class)
+    dyn_off = dyn_ph["p_offset"]
+    dyn_tags: dict[int, int] = {}
+    for i in range(min(dyn_ph["p_filesz"], len(data) - dyn_off) // dyn_step):
+        tag, val = struct.unpack_from(dyn_fmt, data, dyn_off + i * dyn_step)
+        if tag == DT_NULL:
+            break
+        dyn_tags[tag] = val
+
+    if DT_SYMTAB not in dyn_tags or DT_STRTAB not in dyn_tags or DT_STRSZ not in dyn_tags:
+        return {}
+
+    def vaddr_to_file_off(vaddr: int) -> int:
+        for ph in loads:
+            if ph["p_vaddr"] <= vaddr < ph["p_vaddr"] + ph["p_filesz"]:
+                return ph["p_offset"] + (vaddr - ph["p_vaddr"])
+        return max(0, vaddr - min_vaddr)
+
+    str_off = vaddr_to_file_off(dyn_tags[DT_STRTAB])
+    str_size = dyn_tags[DT_STRSZ]
+    sym_off = vaddr_to_file_off(dyn_tags[DT_SYMTAB])
+    sym_ent = dyn_tags.get(DT_SYMENT, 24 if elf_class == ELFCLASS64 else 16)
+    if str_off + str_size > len(data) or sym_off >= len(data):
+        return {}
+
+    buf = bytearray(data)
+    sym_count = 0
+    if DT_HASH in dyn_tags:
+        sym_count = _count_dynsym_from_hash(buf, vaddr_to_file_off(dyn_tags[DT_HASH]), len(buf))
+    if sym_count == 0 and DT_GNU_HASH in dyn_tags:
+        sym_count = _count_dynsym_from_gnu_hash(buf, vaddr_to_file_off(dyn_tags[DT_GNU_HASH]), len(buf), elf_class)
+    if sym_count <= 0:
+        return {}
+
+    str_pool = data[str_off : str_off + str_size]
+    exports: dict[str, int] = {}
+    for idx in range(sym_count):
+        pos = sym_off + idx * sym_ent
+        if pos + sym_ent > len(data):
+            break
+        if elf_class == ELFCLASS64:
+            st_name, _st_info, _st_other, st_shndx, st_value, _st_size = struct.unpack_from("<IBBHQQ", data, pos)
+        else:
+            st_name, st_value, _st_size, _st_info, _st_other, st_shndx = struct.unpack_from("<IIIBBH", data, pos)
+        if st_shndx == 0 or st_value == 0 or st_name >= len(str_pool):
+            continue
+        end = str_pool.find(b"\x00", st_name)
+        if end > st_name:
+            name = str_pool[st_name:end].decode("utf-8", errors="replace")
+            exports[name] = st_value - min_vaddr
+    return exports
+
+
+def _scan_arm64_adrp_targets(
+    data: bytes,
+    vaddr_to_off,
+    func_rva: int,
+    max_depth: int = 2,
+    visited: set[int] | None = None,
+) -> list[int]:
+    """Decode ARM64 ADRP + ADD/LDR pairs and follow up to max_depth B/BL hops to collect .data/.bss RVAs."""
+    if visited is None:
+        visited = set()
+    if func_rva in visited or max_depth < 0:
+        return []
+    visited.add(func_rva)
+
+    file_off = vaddr_to_off(func_rva)
+    if file_off <= 0 or file_off + 4 > len(data):
+        return []
+
+    targets: list[int] = []
+    pages: dict[int, int] = {}
+    branch_targets: list[int] = []
+
+    for i in range(64):
+        cur_off = file_off + i * 4
+        if cur_off + 4 > len(data):
+            break
+        insn = struct.unpack_from("<I", data, cur_off)[0]
+        pc = func_rva + i * 4
+
+        # RET
+        if insn == 0xD65F03C0:
+            break
+
+        # ADRP Xd, #imm
+        if (insn & 0x9F000000) == 0x90000000:
+            rd = insn & 0x1F
+            immlo = (insn >> 29) & 0x3
+            immhi = (insn >> 5) & 0x7FFFF
+            imm21 = (immhi << 2) | immlo
+            if imm21 & (1 << 20):
+                imm21 -= 1 << 21
+            pages[rd] = (pc & ~0xFFF) + (imm21 << 12)
+            continue
+
+        # ADD Xd, Xn, #imm12{, LSL #12}
+        if (insn & 0xFF800000) == 0x91000000:
+            rd = insn & 0x1F
+            rn = (insn >> 5) & 0x1F
+            if rn in pages:
+                imm12 = (insn >> 10) & 0xFFF
+                sh = (insn >> 22) & 1
+                addr = pages[rn] + (imm12 << (12 if sh else 0))
+                if addr not in targets:
+                    targets.append(addr)
+                pages[rd] = addr
+            continue
+
+        # LDR Xt, [Xn, #pimm] (64-bit unsigned offset)
+        if (insn & 0xFFC00000) == 0xF9400000:
+            rn = (insn >> 5) & 0x1F
+            if rn in pages:
+                imm12 = (insn >> 10) & 0xFFF
+                addr = pages[rn] + (imm12 << 3)
+                if addr not in targets:
+                    targets.append(addr)
+            continue
+
+        # B / BL #imm26
+        if (insn & 0x7C000000) == 0x14000000:
+            imm26 = insn & 0x3FFFFFF
+            if imm26 & (1 << 25):
+                imm26 -= 1 << 26
+            tgt = pc + (imm26 << 2)
+            if tgt not in branch_targets:
+                branch_targets.append(tgt)
+            if (insn & 0x80000000) == 0:  # unconditional tail B
+                break
+
+    for tgt in branch_targets[:6]:
+        for sub_addr in _scan_arm64_adrp_targets(data, vaddr_to_off, tgt, max_depth - 1, visited):
+            if sub_addr not in targets:
+                targets.append(sub_addr)
+    return targets
+
+
+def extract_il2cpp_bss_candidates(path: Path) -> dict[str, list[int]]:
+    """Extract candidate .bss/.got RVAs for Il2Cpp globals from exported ARM64 IL2CPP symbols."""
+    data = path.read_bytes()
+    if len(data) < 64 or data[:4] != ELF_MAGIC:
+        return {"corlibRvas": [], "assembliesRvas": [], "typeTableRvas": [], "domainRvas": []}
+
+    elf_class = data[4]
+    eh_fmt, _ = _ehdr_format(elf_class)
+    fields = struct.unpack_from(eh_fmt, data, 0)
+    e_machine = fields[2]
+    e_phoff = fields[5]
+    e_phentsize = fields[9]
+    e_phnum = fields[10]
+
+    if e_machine != EM_AARCH64:
+        return {"corlibRvas": [], "assembliesRvas": [], "typeTableRvas": [], "domainRvas": []}
+
+    _ph_fmt, ph_size = _phdr_format(elf_class)
+    ph_step = e_phentsize or ph_size
+    phdrs = [_unpack_phdr(elf_class, data, e_phoff + i * ph_step) for i in range(e_phnum)]
+    loads = [ph for ph in phdrs if ph["p_type"] == PT_LOAD]
+    min_vaddr = min((ph["p_vaddr"] for ph in loads), default=0)
+
+    def rva_to_off(rva: int) -> int:
+        vaddr = min_vaddr + rva
+        for ph in loads:
+            if ph["p_vaddr"] <= vaddr < ph["p_vaddr"] + ph["p_filesz"]:
+                return ph["p_offset"] + (vaddr - ph["p_vaddr"])
+        return rva
+
+    exports = parse_dynsym_exports(path)
+    result = {
+        "corlibRvas": [],
+        "assembliesRvas": [],
+        "typeTableRvas": [],
+        "domainRvas": [],
+    }
+    mapping = {
+        "il2cpp_get_corlib": "corlibRvas",
+        "il2cpp_domain_get_assemblies": "assembliesRvas",
+        "il2cpp_image_get_class": "typeTableRvas",
+        "il2cpp_domain_get": "domainRvas",
+    }
+    for sym, key in mapping.items():
+        if sym in exports:
+            result[key] = _scan_arm64_adrp_targets(data, rva_to_off, exports[sym], max_depth=2)
+    return result

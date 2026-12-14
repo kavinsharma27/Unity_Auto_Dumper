@@ -108,7 +108,16 @@ def extract_metadata_strings(metadata_path: Path, limit: int = 25000) -> list[di
     return results
 
 
-def find_and_extract_metadata_in_bytes(blob: bytes) -> tuple[bytes, int] | None:
+MIN_METADATA_BYTES = 131072
+MAX_METADATA_BYTES = 200 * 1024 * 1024
+
+
+def find_and_extract_metadata_in_bytes(
+    blob: bytes,
+    *,
+    min_bytes: int = MIN_METADATA_BYTES,
+    min_pairs: int = 10,
+) -> tuple[bytes, int] | None:
     """Scan a raw memory buffer for a valid IL2CPP global-metadata.dat image and return trimmed bytes + version."""
     magic = b"\xaf\x1b\xb1\xfa"
     pos = 0
@@ -128,14 +137,14 @@ def find_and_extract_metadata_in_bytes(blob: bytes) -> tuple[bytes, int] | None:
                 for i in range(pair_count):
                     off, sz = struct.unpack_from("<II", blob, idx + 8 + i * entry_bytes)
                     if sz > 0:
-                        if off < header_bytes or off > 0x10000000 or sz > 0x10000000:
+                        if off < header_bytes or off > MAX_METADATA_BYTES or sz > MAX_METADATA_BYTES:
                             ok = False
                             break
                         end = off + sz
                         if end > max_end:
                             max_end = end
                         valid_pairs += 1
-                if ok and valid_pairs >= 4 and idx + max_end <= len(blob):
+                if ok and valid_pairs >= min_pairs and max_end >= min_bytes and idx + max_end <= len(blob):
                     return blob[idx : idx + max_end], version
         pos = idx + 1
 
@@ -727,14 +736,21 @@ def generate_dummy_dlls(runtime_bundle: dict[str, object], dummy_dir: Path) -> l
         by_assembly.setdefault(asm, []).append(cls)
 
     created: list[str] = []
-    for asm_name, classes in by_assembly.items():
-        safe_asm = re.sub(r'[<>:"/\\|?*]', "_", asm_name)
+    seen_files: set[str] = set()
+    for idx, (asm_name, classes) in enumerate(by_assembly.items()):
+        # Strip ASCII control characters and illegal Windows filename characters
+        safe_asm = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]', "_", asm_name).strip(" .")
+        if not safe_asm or not any(ch.isalnum() for ch in safe_asm):
+            safe_asm = f"Assembly_{idx}"
         if not safe_asm.lower().endswith(".dll"):
             file_name = f"{safe_asm}.dll"
             clean_asm_name = safe_asm
         else:
             file_name = safe_asm
             clean_asm_name = safe_asm[:-4]
+        if file_name.lower() in seen_files:
+            file_name = f"{clean_asm_name}_{idx}.dll"
+        seen_files.add(file_name.lower())
         dll_path = dummy_dir / file_name
         dll_path.write_bytes(_build_minimal_dotnet_dll(clean_asm_name, classes))
         created.append(file_name)

@@ -341,14 +341,26 @@ class UniversalDumperTests(unittest.TestCase):
             self.assertEqual(parsed["classes"][0]["fields"][0]["name"], "hp")
             self.assertEqual(parsed["classes"][0]["methods"][0]["name"], "Jump")
 
-            # Verify raw memory buffer extraction + trimming
+            # Verify raw memory buffer extraction + trimming and false-positive rejection
             blob = b"\x00" * 137 + bytes(buf) + b"\xff" * 200
-            extracted = find_and_extract_metadata_in_bytes(blob)
+            self.assertIsNone(find_and_extract_metadata_in_bytes(blob))
+            extracted = find_and_extract_metadata_in_bytes(blob, min_bytes=256, min_pairs=4)
             self.assertIsNotNone(extracted)
             assert extracted is not None
             trimmed, ver = extracted
             self.assertEqual(ver, 29)
             self.assertEqual(len(trimmed), len(buf))
+
+    def test_dummydll_filename_sanitization(self) -> None:
+        bundle = {
+            "assemblies": ["\n\x01\r<>:\"|?*", "Valid.Assembly"],
+            "classes": [],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            dlls = generate_dummy_dlls(bundle, Path(tmp) / "DummyDll")
+            self.assertEqual(len(dlls), 2)
+            self.assertTrue((Path(tmp) / "DummyDll" / dlls[0]).is_file())
+            self.assertIn("Valid.Assembly.dll", dlls)
 
     def test_proc_maps_houdini_split_clustering(self) -> None:
         # Simulate BlueStacks Houdini mapping libil2cpp.so at two addresses 58 TB apart
