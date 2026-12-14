@@ -30,19 +30,114 @@ interface RuntimeClassExport {
 
 const IL2CPP_METADATA_MAGIC = 0xfab11baf;
 const SUPPORTED_METADATA_VERSIONS = new Set([24, 27, 29, 31, 39]);
+const MAX_MODULE_SPAN = 512 * 1024 * 1024;
+const MAX_CLUSTER_GAP = 16 * 1024 * 1024;
 
-function findIl2CppModule(): Module {
-    const direct = Process.findModuleByName("libil2cpp.so");
-    if (direct) {
-        return direct;
+interface Il2CppSpan {
+    name: string;
+    path: string;
+    base: NativePointer;
+    end: NativePointer;
+    size: number;
+}
+
+function hasElfMagic(ptr: NativePointer): boolean {
+    try {
+        return ptr.readU32() === 0x464c457f; // "\x7fELF" little-endian
+    } catch (_) {
+        return false;
     }
-    const candidates = Process.enumerateModules().filter(m =>
-        m.name.toLowerCase().includes("libil2cpp")
-    );
-    if (candidates.length > 0) {
-        return candidates[0];
+}
+
+function findIl2CppSpan(): Il2CppSpan {
+    const direct =
+        Process.findModuleByName("libil2cpp.so") ??
+        Process.enumerateModules().find(m => m.name.toLowerCase().includes("libil2cpp"));
+
+    if (direct && direct.size > 0 && direct.size <= MAX_MODULE_SPAN) {
+        let minBase = direct.base;
+        let maxEnd = direct.base.add(direct.size);
+        const modPath = direct.path;
+        const nearby = Process.enumerateRanges("---").filter(r => {
+            if (r.file && r.file.path === modPath) {
+                const distFromStart = r.base.compare(minBase) >= 0
+                    ? r.base.sub(minBase).toInt32()
+                    : minBase.sub(r.base).toInt32();
+                return distFromStart <= MAX_MODULE_SPAN;
+            }
+            return r.base.compare(minBase) >= 0 && r.base.compare(maxEnd) <= 0;
+        });
+        for (const r of nearby) {
+            if (r.base.compare(minBase) < 0) {
+                minBase = r.base;
+            }
+            const rEnd = r.base.add(r.size);
+            if (rEnd.compare(maxEnd) > 0 && rEnd.sub(minBase).toInt32() <= MAX_MODULE_SPAN) {
+                maxEnd = rEnd;
+            }
+        }
+        return {
+            name: direct.name,
+            path: direct.path,
+            base: minBase,
+            end: maxEnd,
+            size: maxEnd.sub(minBase).toInt32()
+        };
     }
-    throw new Error("libil2cpp.so is not loaded in target process.");
+
+    // Fallback for Houdini / custom loaders where libil2cpp.so is mapped in /proc/self/maps
+    // via Process.enumerateRanges("---") without appearing in linker64's module list.
+    const libRanges = Process.enumerateRanges("---")
+        .filter(r => r.file && r.file.path.toLowerCase().includes("libil2cpp"))
+        .sort((a, b) => a.base.compare(b.base));
+
+    if (libRanges.length === 0) {
+        throw new Error("libil2cpp.so is not mapped in target process.");
+    }
+
+    const clusters: { base: NativePointer; end: NativePointer; path: string; hasExec: boolean }[] = [];
+    for (const r of libRanges) {
+        const rEnd = r.base.add(r.size);
+        const rExec = r.protection.includes("x");
+        const prev = clusters.length > 0 ? clusters[clusters.length - 1] : null;
+        if (
+            prev &&
+            r.base.compare(prev.end) >= 0 &&
+            r.base.sub(prev.end).toInt32() <= MAX_CLUSTER_GAP &&
+            rEnd.sub(prev.base).toInt32() <= MAX_MODULE_SPAN
+        ) {
+            if (rEnd.compare(prev.end) > 0) {
+                prev.end = rEnd;
+            }
+            prev.hasExec = prev.hasExec || rExec;
+        } else {
+            clusters.push({
+                base: r.base,
+                end: rEnd,
+                path: r.file ? r.file.path : "libil2cpp.so",
+                hasExec: rExec
+            });
+        }
+    }
+
+    const chosen =
+        clusters.find(c => hasElfMagic(c.base) && c.hasExec) ??
+        clusters.find(c => hasElfMagic(c.base)) ??
+        clusters.find(c => c.hasExec) ??
+        clusters[0];
+
+    const spanSize = chosen.end.sub(chosen.base).toInt32();
+    if (spanSize <= 0 || spanSize > MAX_MODULE_SPAN) {
+        throw new Error(`Invalid libil2cpp.so cluster span: ${spanSize}`);
+    }
+
+    return {
+        name: "libil2cpp.so",
+        path: chosen.path,
+        base: chosen.base,
+        end: chosen.end,
+        size: spanSize
+    };
 }
 
 function writeBytesChunked(filePath: string, base: NativePointer, totalSize: number): { bytesWritten: number; zeroedPages: number } {
@@ -171,51 +266,29 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
 rpc.exports = {
     // Pure module/process query — never calls Il2Cpp.perform() so it cannot hang on Houdini or custom builds.
     info(): Record<string, string | number> {
-        const mod = findIl2CppModule();
+        const span = findIl2CppSpan();
         return {
-            moduleName: mod.name,
-            modulePath: mod.path,
-            moduleBase: mod.base.toString(),
-            moduleSize: mod.size,
+            moduleName: span.name,
+            modulePath: span.path,
+            moduleBase: span.base.toString(),
+            moduleSize: span.size,
             arch: Process.arch,
             pointerSize: Process.pointerSize
         };
     },
 
     dumpModule(fileName: string, directory: string): Record<string, unknown> {
-        const mod = findIl2CppModule();
-        const modPath = mod.path;
-        let minBase = mod.base;
-        let maxEnd = mod.base.add(mod.size);
-
-        const ranges = Process.enumerateRanges("---").filter(r => {
-            if (r.file && r.file.path === modPath) {
-                return true;
-            }
-            return r.base.compare(minBase) >= 0 && r.base.compare(maxEnd) < 0;
-        });
-
-        for (const r of ranges) {
-            if (r.base.compare(minBase) < 0) {
-                minBase = r.base;
-            }
-            const rEnd = r.base.add(r.size);
-            if (rEnd.compare(maxEnd) > 0) {
-                maxEnd = rEnd;
-            }
-        }
-
-        const totalSize = maxEnd.sub(minBase).toInt32();
+        const span = findIl2CppSpan();
         const destination = `${directory}/${fileName}`;
-        const stats = writeBytesChunked(destination, minBase, totalSize);
+        const stats = writeBytesChunked(destination, span.base, span.size);
 
         return {
             path: destination,
-            moduleName: mod.name,
-            modulePath: modPath,
-            base: minBase.toString(),
-            end: maxEnd.toString(),
-            size: totalSize,
+            moduleName: span.name,
+            modulePath: span.path,
+            base: span.base.toString(),
+            end: span.end.toString(),
+            size: span.size,
             bytesWritten: stats.bytesWritten,
             zeroedPages: stats.zeroedPages,
             arch: Process.arch,
@@ -295,10 +368,10 @@ rpc.exports = {
 
         await withTimeout(
             Il2Cpp.perform(() => {
-                const mod = findIl2CppModule();
-                const baseAddr = mod.base;
+                const span = findIl2CppSpan();
+                const baseAddr = span.base;
                 moduleBaseStr = baseAddr.toString();
-                moduleSize = mod.size;
+                moduleSize = span.size;
                 unityVersion = Il2Cpp.unityVersion;
                 identifier = Il2Cpp.application.identifier ?? "";
                 appVersion = Il2Cpp.application.version ?? "";

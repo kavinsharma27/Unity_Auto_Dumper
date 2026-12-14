@@ -299,6 +299,81 @@ def _pull_remote_file(adb_path: Path, serial: str, remote_path: str, local_path:
     adb_root_shell(adb_path, serial, f"rm -f {remote_path} {remote_copy}", check=False)
 
 
+MAX_LIB_SPAN = 512 * 1024 * 1024
+MAX_CLUSTER_GAP = 16 * 1024 * 1024
+
+
+def select_libil2cpp_clusters(maps_raw: str) -> list[dict[str, object]]:
+    """Group /proc/<pid>/maps libil2cpp.so entries into contiguous virtual address clusters."""
+    raw_segs: list[tuple[int, int, str]] = []
+    all_lines: list[tuple[int, int, str, str]] = []
+
+    for line in maps_raw.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 2 or "-" not in parts[0]:
+            continue
+        start_s, end_s = parts[0].split("-", 1)
+        perms = parts[1]
+        path_col = parts[5].strip() if len(parts) >= 6 else ""
+        try:
+            start = int(start_s, 16)
+            end = int(end_s, 16)
+        except ValueError:
+            continue
+        if end <= start:
+            continue
+        all_lines.append((start, end, perms, path_col))
+        if "libil2cpp.so" in path_col:
+            raw_segs.append((start, end, perms))
+
+    if not raw_segs:
+        return []
+
+    raw_segs.sort(key=lambda s: s[0])
+    clusters: list[dict[str, object]] = []
+    for start, end, perms in raw_segs:
+        prev = clusters[-1] if clusters else None
+        if (
+            prev
+            and start - int(prev["end"]) <= MAX_CLUSTER_GAP
+            and end - int(prev["base"]) <= MAX_LIB_SPAN
+        ):
+            prev["end"] = max(int(prev["end"]), end)
+            prev["segments"].append((start, end, perms))
+            prev["hasExec"] = bool(prev["hasExec"]) or ("x" in perms)
+            prev["hasWrite"] = bool(prev["hasWrite"]) or ("w" in perms)
+        else:
+            clusters.append(
+                {
+                    "base": start,
+                    "end": end,
+                    "segments": [(start, end, perms)],
+                    "hasExec": "x" in perms,
+                    "hasWrite": "w" in perms,
+                }
+            )
+
+    # Append immediate trailing anonymous .bss segment to each cluster if contiguous
+    for cluster in clusters:
+        c_end = int(cluster["end"])
+        c_base = int(cluster["base"])
+        for start, end, perms, path_col in all_lines:
+            if (
+                start == c_end
+                and (not path_col or "[anon" in path_col)
+                and perms.startswith("r")
+                and (end - start) <= 32 * 1024 * 1024
+                and (end - c_base) <= MAX_LIB_SPAN
+            ):
+                cluster["segments"].append((start, end, perms))
+                cluster["end"] = end
+                c_end = end
+        cluster["size"] = int(cluster["end"]) - int(cluster["base"])
+
+    clusters.sort(key=lambda c: (not bool(c["hasExec"]), not bool(c["hasWrite"]), -int(c["size"])))
+    return clusters
+
+
 def _root_proc_mem_dump(
     *,
     adb_path: Path,
@@ -314,64 +389,57 @@ def _root_proc_mem_dump(
     if not maps_raw.strip():
         raise DumpError(f"Could not read /proc/{pid}/maps for direct root memory dump.")
 
-    lib_segments: list[tuple[int, int, str]] = []
-    anon_candidates: list[tuple[int, int, str]] = []
-    for line in maps_raw.splitlines():
-        parts = line.split(None, 5)
-        if len(parts) < 2 or "-" not in parts[0]:
-            continue
-        start_s, end_s = parts[0].split("-", 1)
-        perms = parts[1]
-        path_col = parts[5].strip() if len(parts) >= 6 else ""
-        try:
-            start = int(start_s, 16)
-            end = int(end_s, 16)
-        except ValueError:
-            continue
-        size = end - start
-        if size <= 0:
-            continue
-
-        if "libil2cpp.so" in path_col:
-            lib_segments.append((start, end, perms))
-        elif (
-            need_metadata_from_mem
-            and perms.startswith("r")
-            and 2 * 1024 * 1024 <= size <= 96 * 1024 * 1024
-            and not any(
-                skip in path_col
-                for skip in ("/system/", "/vendor/", "/apex/", ".art", ".oat", ".vdex", ".odex", ".dex", ".ttf", ".apk", ".so")
-            )
-        ):
-            anon_candidates.append((start, end, path_col or "[anon]"))
-
-    if not lib_segments:
+    clusters = select_libil2cpp_clusters(maps_raw)
+    if not clusters:
         raise DumpError(f"libil2cpp.so is not mapped in /proc/{pid}/maps.")
 
-    lib_segments.sort(key=lambda s: s[0])
-    min_base = lib_segments[0][0]
-    max_end = max(s[1] for s in lib_segments)
-    total_size = max_end - min_base
+    # Verify which cluster base starts with \x7fELF ("f0VMRg==" in base64)
+    chosen = clusters[0]
+    if len(clusters) > 1:
+        for cand in clusters:
+            skip_p = int(cand["base"]) // 4096
+            sig = adb_root_shell(
+                adb_path,
+                serial,
+                f"dd if=/proc/{pid}/mem bs=4096 skip={skip_p} count=1 2>/dev/null | head -c 4 | base64",
+                timeout=8,
+                check=False,
+            ).strip()
+            if sig == "f0VMRg==":
+                chosen = cand
+                break
 
-    for line in maps_raw.splitlines():
-        parts = line.split(None, 5)
-        if len(parts) < 2 or "-" not in parts[0]:
-            continue
-        start_s, end_s = parts[0].split("-", 1)
-        perms = parts[1]
-        path_col = parts[5].strip() if len(parts) >= 6 else ""
-        try:
-            start = int(start_s, 16)
-            end = int(end_s, 16)
-        except ValueError:
-            continue
-        if start == max_end and (not path_col or "[anon" in path_col) and (end - start) <= 32 * 1024 * 1024 and perms.startswith("r"):
-            lib_segments.append((start, end, perms))
-            max_end = end
-            total_size = max_end - min_base
+    min_base = int(chosen["base"])
+    total_size = int(chosen["size"])
+    lib_segments: list[tuple[int, int, str]] = list(chosen["segments"])
+
+    anon_candidates: list[tuple[int, int, str]] = []
+    if need_metadata_from_mem:
+        for line in maps_raw.splitlines():
+            parts = line.split(None, 5)
+            if len(parts) < 2 or "-" not in parts[0]:
+                continue
+            start_s, end_s = parts[0].split("-", 1)
+            perms = parts[1]
+            path_col = parts[5].strip() if len(parts) >= 6 else ""
+            try:
+                start = int(start_s, 16)
+                end = int(end_s, 16)
+            except ValueError:
+                continue
+            size = end - start
+            if (
+                perms.startswith("r")
+                and 1 * 1024 * 1024 <= size <= 96 * 1024 * 1024
+                and not any(
+                    skip in path_col
+                    for skip in ("/system/", "/vendor/", "/apex/", ".art", ".oat", ".vdex", ".odex", ".dex", ".ttf", ".apk", ".so")
+                )
+            ):
+                anon_candidates.append((start, end, path_col or "[anon]"))
 
     progress_cb(48, "DUMPING MEMORY")
-    emit("DUMP", "INFO", f"Dumping libil2cpp.so ({total_size / (1024 * 1024):.1f} MB) via root /proc/{pid}/mem...")
+    emit("DUMP", "INFO", f"Dumping libil2cpp.so ({total_size / (1024 * 1024):.1f} MB) @ {hex(min_base)} via root /proc/{pid}/mem...")
 
     remote_so = f"/sdcard/Download/libil2cpp-proc-{int(time.time())}.so"
     dd_cmds = [f"rm -f {remote_so}; truncate -s {total_size} {remote_so} 2>/dev/null || true"]
@@ -398,19 +466,36 @@ def _root_proc_mem_dump(
     progress_cb(72, "RECONSTRUCTING ELF")
     emit("DUMP", "INFO", "Reconstructing ELF program headers & dynamic sections for IDA/Ghidra...")
     reconstructed_so = run_dir / "libil2cpp.so"
-    elf_info = reconstruct_elf_from_memory(raw_so_path, reconstructed_so, runtime_base=min_base)
-    raw_so_path.unlink(missing_ok=True)
-    emit(
-        "ARCH",
-        "SUCCESS" if elf_info.is_valid else "INFO",
-        f"ELF reconstructed: {elf_info.architecture} | Segments: {elf_info.load_segments} | Sections: {elf_info.shnum} | Dynamic symbols: {elf_info.dynamic_symbols}",
-    )
+    elf_info: ElfInspection | None = None
+    try:
+        elf_info = reconstruct_elf_from_memory(raw_so_path, reconstructed_so, runtime_base=min_base)
+        emit(
+            "ARCH",
+            "SUCCESS" if elf_info.is_valid else "INFO",
+            f"ELF reconstructed: {elf_info.architecture} | Segments: {elf_info.load_segments} | Sections: {elf_info.shnum} | Dynamic symbols: {elf_info.dynamic_symbols}",
+        )
+    except Exception as elf_err:
+        emit("ARCH", "INFO", f"Runtime ELF header repair skipped ({elf_err}); keeping extracted APK libil2cpp.so if available.")
+        if not reconstructed_so.is_file():
+            raw_so_path.replace(reconstructed_so)
+    finally:
+        raw_so_path.unlink(missing_ok=True)
 
     meta_found = False
-    if need_metadata_from_mem and anon_candidates:
+    if need_metadata_from_mem:
+        # First check inside the dumped libil2cpp.so bytes (some protectors embed/decrypt metadata there)
+        if reconstructed_so.is_file():
+            embedded = find_and_extract_metadata_in_bytes(reconstructed_so.read_bytes())
+            if embedded:
+                meta_bytes, meta_ver = embedded
+                (run_dir / "global-metadata.dat").write_bytes(meta_bytes)
+                meta_found = True
+                emit("DUMP", "SUCCESS", f"Recovered embedded global-metadata.dat (v{meta_ver}, {len(meta_bytes):,} bytes)")
+
+    if need_metadata_from_mem and not meta_found and anon_candidates:
         anon_candidates.sort(key=lambda item: abs((item[1] - item[0]) - 16 * 1024 * 1024))
-        emit("DUMP", "INFO", f"Scanning {min(len(anon_candidates), 8)} memory region(s) for decrypted global-metadata.dat...")
-        for idx, (r_start, r_end, r_label) in enumerate(anon_candidates[:8]):
+        emit("DUMP", "INFO", f"Scanning {min(len(anon_candidates), 12)} memory region(s) for decrypted global-metadata.dat...")
+        for idx, (r_start, r_end, r_label) in enumerate(anon_candidates[:12]):
             skip_pages = r_start // 4096
             count_pages = (r_end - r_start) // 4096
             remote_reg = f"/sdcard/Download/memreg-{pid}-{idx}.bin"
@@ -429,8 +514,7 @@ def _root_proc_mem_dump(
                     extracted = find_and_extract_metadata_in_bytes(local_reg.read_bytes())
                     if extracted:
                         meta_bytes, meta_ver = extracted
-                        meta_dest = run_dir / "global-metadata.dat"
-                        meta_dest.write_bytes(meta_bytes)
+                        (run_dir / "global-metadata.dat").write_bytes(meta_bytes)
                         meta_found = True
                         emit(
                             "DUMP",
@@ -447,15 +531,19 @@ def _root_proc_mem_dump(
         "moduleBase": hex(min_base),
         "moduleSize": total_size,
         "metadataFromMemory": {"found": meta_found},
-        "elfInspection": {
-            "isValid": elf_info.is_valid,
-            "architecture": elf_info.architecture,
-            "bitness": elf_info.bitness,
-            "loadSegments": elf_info.load_segments,
-            "sections": elf_info.shnum,
-            "dynamicSymbols": elf_info.dynamic_symbols,
-            "issues": list(elf_info.issues),
-        },
+        "elfInspection": (
+            {
+                "isValid": elf_info.is_valid,
+                "architecture": elf_info.architecture,
+                "bitness": elf_info.bitness,
+                "loadSegments": elf_info.load_segments,
+                "sections": elf_info.shnum,
+                "dynamicSymbols": elf_info.dynamic_symbols,
+                "issues": list(elf_info.issues),
+            }
+            if elf_info
+            else None
+        ),
         "dump": {
             "path": str(run_dir / "dump.cs"),
             "runtimeJsonPath": None,
@@ -622,17 +710,32 @@ def runtime_dump(
     emit("DUMP", "INFO", "Reconstructing ELF program headers & dynamic sections for IDA/Ghidra...")
     runtime_base_int = int(str(mod_res.get("base") or "0"), 16)
     reconstructed_so = run_dir / "libil2cpp.so"
-    elf_info: ElfInspection = reconstruct_elf_from_memory(
-        raw_so_path,
-        reconstructed_so,
-        runtime_base=runtime_base_int,
-    )
-    raw_so_path.unlink(missing_ok=True)
-    emit(
-        "ARCH",
-        "SUCCESS" if elf_info.is_valid else "INFO",
-        f"ELF reconstructed: {elf_info.architecture} | Segments: {elf_info.load_segments} | Sections: {elf_info.shnum} | Dynamic symbols: {elf_info.dynamic_symbols}",
-    )
+    elf_info: ElfInspection | None = None
+    try:
+        elf_info = reconstruct_elf_from_memory(
+            raw_so_path,
+            reconstructed_so,
+            runtime_base=runtime_base_int,
+        )
+        emit(
+            "ARCH",
+            "SUCCESS" if elf_info.is_valid else "INFO",
+            f"ELF reconstructed: {elf_info.architecture} | Segments: {elf_info.load_segments} | Sections: {elf_info.shnum} | Dynamic symbols: {elf_info.dynamic_symbols}",
+        )
+    except Exception as elf_err:
+        emit("ARCH", "INFO", f"Runtime ELF header repair skipped ({elf_err}); keeping extracted APK libil2cpp.so if available.")
+        if not reconstructed_so.is_file():
+            raw_so_path.replace(reconstructed_so)
+    finally:
+        raw_so_path.unlink(missing_ok=True)
+
+    if need_metadata_from_mem and not meta_mem_res.get("found") and reconstructed_so.is_file():
+        embedded = find_and_extract_metadata_in_bytes(reconstructed_so.read_bytes())
+        if embedded:
+            meta_bytes, meta_ver = embedded
+            (run_dir / "global-metadata.dat").write_bytes(meta_bytes)
+            meta_mem_res = {"found": True, "version": meta_ver, "source": "embedded-in-libil2cpp"}
+            emit("DUMP", "SUCCESS", f"Recovered embedded global-metadata.dat (v{meta_ver}, {len(meta_bytes):,} bytes)")
 
     class_count = 0
     if dump_cs_path.is_file() and dump_cs_path.stat().st_size >= 256:
@@ -645,15 +748,19 @@ def runtime_dump(
         "target": info,
         "moduleDump": mod_res,
         "metadataFromMemory": meta_mem_res,
-        "elfInspection": {
-            "isValid": elf_info.is_valid,
-            "architecture": elf_info.architecture,
-            "bitness": elf_info.bitness,
-            "loadSegments": elf_info.load_segments,
-            "sections": elf_info.shnum,
-            "dynamicSymbols": elf_info.dynamic_symbols,
-            "issues": list(elf_info.issues),
-        },
+        "elfInspection": (
+            {
+                "isValid": elf_info.is_valid,
+                "architecture": elf_info.architecture,
+                "bitness": elf_info.bitness,
+                "loadSegments": elf_info.load_segments,
+                "sections": elf_info.shnum,
+                "dynamicSymbols": elf_info.dynamic_symbols,
+                "issues": list(elf_info.issues),
+            }
+            if elf_info
+            else None
+        ),
         "elapsedSeconds": round(time.monotonic() - started, 3),
         "dump": {
             "path": str(dump_cs_path),

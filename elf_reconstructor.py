@@ -399,6 +399,8 @@ def reconstruct_elf_from_memory(
     min_vaddr = min(ph["p_vaddr"] for ph in loads)
     max_vaddr = max(ph["p_vaddr"] + ph["p_memsz"] for ph in loads)
     target_len = max_vaddr - min_vaddr
+    if target_len <= 0 or target_len > 512 * 1024 * 1024:
+        raise ElfError(f"Unreasonable ELF virtual span ({target_len} bytes); header may be corrupted in memory.")
     if len(buf) < target_len:
         buf.extend(b"\x00" * (target_len - len(buf)))
 

@@ -13,6 +13,7 @@ if str(ROOT) not in sys.path:
 
 from adb_discovery import _abi_from_lib_path, format_arch_badge, normalize_abi, parse_apk_info
 from deobfuscate_dump import detect_obfuscation, generate_outputs
+from dump_il2cpp import select_libil2cpp_clusters
 from elf_reconstructor import (
     DT_HASH,
     DT_NULL,
@@ -348,6 +349,24 @@ class UniversalDumperTests(unittest.TestCase):
             trimmed, ver = extracted
             self.assertEqual(ver, 29)
             self.assertEqual(len(trimmed), len(buf))
+
+    def test_proc_maps_houdini_split_clustering(self) -> None:
+        # Simulate BlueStacks Houdini mapping libil2cpp.so at two addresses 58 TB apart
+        maps = "\n".join(
+            [
+                "4000000000-4003000000 r-xp 00000000 00:00 0 /data/app/com.dts.freefiremax/lib/arm64/libil2cpp.so",
+                "4003000000-4003200000 r--p 03000000 00:00 0 /data/app/com.dts.freefiremax/lib/arm64/libil2cpp.so",
+                "4003200000-4003400000 rw-p 03200000 00:00 0 /data/app/com.dts.freefiremax/lib/arm64/libil2cpp.so",
+                "4003400000-4003600000 rw-p 00000000 00:00 0 [anon:.bss]",
+                "782300000000-782303000000 r--p 00000000 00:00 0 /data/app/com.dts.freefiremax/lib/arm64/libil2cpp.so",
+            ]
+        )
+        clusters = select_libil2cpp_clusters(maps)
+        self.assertEqual(len(clusters), 2)
+        chosen = clusters[0]
+        self.assertEqual(chosen["base"], 0x4000000000)
+        self.assertEqual(chosen["size"], 0x3600000)
+        self.assertLess(chosen["size"], 64 * 1024 * 1024)
 
 
 if __name__ == "__main__":
